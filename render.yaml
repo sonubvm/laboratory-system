@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: dynamic-laboratory-system
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: LAB_DATA_DIR
+        value: /app/data
