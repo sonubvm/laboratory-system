@@ -33,7 +33,7 @@ export default function ReportPrintView({ report, settings, onBack }) {
             Exact A4 clinical layout • Abnormal values automatically bolded
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div className="topbar-actions">
           <button className="btn secondary" onClick={onBack}>
             Back to Reports
           </button>

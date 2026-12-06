@@ -28,6 +28,30 @@ body {
   min-height: 100vh;
 }
 
+.mobile-menu-toggle {
+  display: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.nav-links {
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  padding: 12px 10px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
 .sidebar {
   width: 245px;
   background: #0b2545;
@@ -88,8 +112,9 @@ body {
 
 .main-area {
   flex: 1;
+  min-width: 0;
   padding: 22px 26px;
-  overflow-x: auto;
+  overflow-x: hidden;
 }
 
 .topbar {
@@ -213,6 +238,46 @@ label {
   gap: 12px;
 }
 
+.span-2 {
+  grid-column: span 2;
+}
+
+.master-split-grid {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.table-scroll > table.data-table {
+  min-width: 620px;
+}
+
+.inline-map-form {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.inline-map-form input,
+.inline-map-form select {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.topbar-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 table.data-table {
   width: 100%;
   border-collapse: collapse;
@@ -328,6 +393,8 @@ table.data-table th {
   background: #cbd5e1;
   padding: 20px;
   border-radius: 10px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .a4-page {
@@ -483,5 +550,167 @@ table.data-table th {
   .a4-page:last-child {
     page-break-after: auto;
     break-after: auto;
+  }
+}
+
+/* ==================== MOBILE RESPONSIVE (<= 900px & <= 640px) ==================== */
+@media (max-width: 900px) {
+  .app-shell {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100%;
+    padding: 12px 14px;
+  }
+
+  .brand {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0 0 8px 0;
+    margin-bottom: 8px;
+  }
+
+  .mobile-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .nav-links {
+    display: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 4px;
+  }
+
+  .nav-links.open {
+    display: flex;
+  }
+
+  .nav-btn {
+    width: auto;
+    flex: 1 1 140px;
+    justify-content: center;
+    padding: 9px 10px;
+    font-size: 13px;
+    margin-bottom: 0;
+  }
+
+  .sidebar-footer {
+    display: none;
+  }
+
+  .main-area {
+    padding: 14px;
+  }
+
+  .master-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .main-area {
+    padding: 10px;
+  }
+
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .topbar h2 {
+    font-size: 18px;
+  }
+
+  .topbar > .btn,
+  .topbar-actions {
+    width: 100%;
+  }
+
+  .topbar-actions > .btn,
+  .topbar-actions > a.btn {
+    flex: 1 1 120px;
+    justify-content: center;
+  }
+
+  .card {
+    padding: 12px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }
+
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .stat-card {
+    padding: 12px;
+  }
+
+  .stat-value {
+    font-size: 22px;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .span-2 {
+    grid-column: span 1;
+  }
+
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+    padding: 9px 10px;
+  }
+
+  .btn {
+    min-height: 38px;
+    justify-content: center;
+  }
+
+  .btn.sm {
+    min-height: 32px;
+  }
+
+  .modal-backdrop {
+    padding: 6px;
+    align-items: flex-end;
+  }
+
+  .modal-box {
+    width: 100%;
+    max-height: 94vh;
+    border-radius: 12px 12px 6px 6px;
+  }
+
+  .modal-header,
+  .modal-body,
+  .modal-footer {
+    padding: 12px;
+  }
+
+  .modal-footer {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .modal-footer .btn {
+    flex: 1 1 135px;
+  }
+
+  .print-workspace {
+    padding: 8px;
+    border-radius: 8px;
   }
 }

@@ -18,6 +18,12 @@ export default function App() {
 
   const [editingReport, setEditingReport] = useState(undefined); // undefined=closed, null=new, obj=edit
   const [printReport, setPrintReport] = useState(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const selectTab = (nextTab) => {
+    setTab(nextTab);
+    setMobileNavOpen(false);
+  };
 
   const loadCore = async () => {
     const [dash, reps, pns, docs, sets] = await Promise.all([
@@ -58,27 +64,38 @@ export default function App() {
     <div className="app-shell">
       <aside className="sidebar no-print">
         <div className="brand">
-          <h1>Dynamic LIS Pro</h1>
-          <span>Lab Reports &amp; Machine Bridge</span>
+          <div>
+            <h1>Dynamic LIS Pro</h1>
+            <span>Lab Reports &amp; Machine Bridge</span>
+          </div>
+          <button
+            type="button"
+            className="mobile-menu-toggle"
+            onClick={() => setMobileNavOpen((prev) => !prev)}
+          >
+            {mobileNavOpen ? '✕ Close' : '☰ Menu'}
+          </button>
         </div>
 
-        <button className={`nav-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => setTab('dashboard')}>
-          Dashboard
-        </button>
-        <button className={`nav-btn ${tab === 'reports' ? 'active' : ''}`} onClick={() => setTab('reports')}>
-          Patient Reports
-        </button>
-        <button className={`nav-btn ${tab === 'master' ? 'active' : ''}`} onClick={() => setTab('master')}>
-          Test Master (Dynamic)
-        </button>
-        <button className={`nav-btn ${tab === 'machines' ? 'active' : ''}`} onClick={() => setTab('machines')}>
-          Machine Connect &amp; Logs
-        </button>
-        <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
-          Lab &amp; Print Settings
-        </button>
+        <div className={`nav-links ${mobileNavOpen ? 'open' : ''}`}>
+          <button className={`nav-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => selectTab('dashboard')}>
+            Dashboard
+          </button>
+          <button className={`nav-btn ${tab === 'reports' ? 'active' : ''}`} onClick={() => selectTab('reports')}>
+            Patient Reports
+          </button>
+          <button className={`nav-btn ${tab === 'master' ? 'active' : ''}`} onClick={() => selectTab('master')}>
+            Test Master (Dynamic)
+          </button>
+          <button className={`nav-btn ${tab === 'machines' ? 'active' : ''}`} onClick={() => selectTab('machines')}>
+            Machine Connect &amp; Logs
+          </button>
+          <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => selectTab('settings')}>
+            Lab &amp; Print Settings
+          </button>
+        </div>
 
-        <div style={{ marginTop: 'auto', padding: '12px 10px', fontSize: 11, color: '#94a3b8' }}>
+        <div className="sidebar-footer">
           <div>Local Server Mode</div>
           <div style={{ color: '#4ade80', marginTop: 4 }}>● Machine Listener Active</div>
         </div>
@@ -120,7 +137,8 @@ export default function App() {
 
             <div className="card">
               <h4 style={{ marginTop: 0 }}>Connected Machine Listeners</h4>
-              <table className="data-table">
+              <div className="table-scroll">
+                <table className="data-table">
                 <thead>
                   <tr>
                     <th>Analyzer</th>
@@ -144,6 +162,7 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           </div>
         )}
@@ -162,15 +181,15 @@ export default function App() {
               </button>
             </div>
 
-            <div className="card" style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
-                style={{ maxWidth: 320 }}
+                style={{ flex: '1 1 220px', minWidth: 0 }}
                 placeholder="Search Lab No., Patient Name, Doctor..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
               <select
-                style={{ maxWidth: 200 }}
+                style={{ flex: '0 1 200px', minWidth: 140 }}
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
               >
@@ -183,6 +202,7 @@ export default function App() {
             </div>
 
             <div className="card">
+              <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -246,6 +266,7 @@ export default function App() {
                   )}
                 </tbody>
               </table>
+              </div>
             </div>
           </div>
         )}

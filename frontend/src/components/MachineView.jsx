@@ -119,6 +119,7 @@ export default function MachineView({ panels, onRefreshDashboard }) {
             {serialPorts.map((sp) => `${sp.device} (${sp.description})`).join(', ')}
           </div>
         )}
+        <div className="table-scroll">
         <table className="data-table">
           <thead>
             <tr>
@@ -171,6 +172,7 @@ export default function MachineView({ panels, onRefreshDashboard }) {
             ))}
           </tbody>
         </table>
+        </div>
 
         <form onSubmit={handleAddMachine} style={{ marginTop: 14, borderTop: '1px solid #e2e8f0', paddingTop: 12 }}>
           <div className="form-grid">
@@ -279,6 +281,7 @@ export default function MachineView({ panels, onRefreshDashboard }) {
 
       <div className="card">
         <h4 style={{ marginTop: 0 }}>Recent Machine Packets &amp; Unmatched Queue</h4>
+        <div className="table-scroll">
         <table className="data-table">
           <thead>
             <tr>
@@ -335,6 +338,7 @@ export default function MachineView({ panels, onRefreshDashboard }) {
             )}
           </tbody>
         </table>
+        </div>
       </div>
 
       <div className="card">
@@ -351,16 +355,14 @@ export default function MachineView({ panels, onRefreshDashboard }) {
             setNewMap({ machine_code: '', parameter_id: '' });
             await loadAll();
           }}
-          style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}
+          className="inline-map-form"
         >
           <input
-            style={{ width: 200 }}
             placeholder="Analyzer Code (e.g. HGB)"
             value={newMap.machine_code}
             onChange={(e) => setNewMap({ ...newMap, machine_code: e.target.value })}
           />
           <select
-            style={{ width: 340 }}
             value={newMap.parameter_id}
             onChange={(e) => setNewMap({ ...newMap, parameter_id: e.target.value })}
           >

@@ -150,7 +150,7 @@ export default function ReportEditorModal({ report, allPanels, doctors, onClose,
                   placeholder="Auto"
                 />
               </div>
-              <div style={{ gridColumn: 'span 2' }}>
+              <div className="span-2">
                 <label>Patient Name *</label>
                 <input
                   value={form.patient_name}
@@ -298,6 +298,7 @@ export default function ReportEditorModal({ report, allPanels, doctors, onClose,
                   </div>
                 )}
 
+                <div className="table-scroll">
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -365,6 +366,7 @@ export default function ReportEditorModal({ report, allPanels, doctors, onClose,
                     ))}
                   </tbody>
                 </table>
+                </div>
 
                 {Boolean(panel.has_interpretation) && (
                   <div style={{ marginTop: 12 }}>

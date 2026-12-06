@@ -243,7 +243,7 @@ export default function TestMasterView({ panels, onRefresh }) {
         </form>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: 16, alignItems: 'start' }}>
+      <div className="master-split-grid">
         <div className="card" style={{ padding: 10 }}>
           <div style={{ fontWeight: 700, padding: '6px 8px', fontSize: 13, color: '#475569' }}>
             AVAILABLE TESTS ({panels.length})
@@ -297,6 +297,7 @@ export default function TestMasterView({ panels, onRefresh }) {
                 </button>
               </div>
 
+              <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -345,6 +346,7 @@ export default function TestMasterView({ panels, onRefresh }) {
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
 
             <form className="card" onSubmit={handleAddParam}>

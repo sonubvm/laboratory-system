@@ -154,9 +154,30 @@ def test_hl7_astm_parsers_and_live_tcp_machine_ingestion(client: TestClient):
     assert ap.sample_id == "101"
     assert ap.results["TBIL"] == "1.9"
 
-    # Send real MLLP TCP packet to the running HL7 listener on port 5100
+    # Bind a dedicated free port for the test HL7 listener so it never collides with a running server
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        test_port = s.getsockname()[1]
+
+    machines = client.get("/api/machines").json()["machines"]
+    hl7_m = next(m for m in machines if m["protocol"] == "HL7_TCP")
+    client.put(
+        f"/api/machines/{hl7_m['id']}",
+        json={
+            "name": hl7_m["name"],
+            "protocol": "HL7_TCP",
+            "host": "127.0.0.1",
+            "port": test_port,
+            "serial_port": "",
+            "baud_rate": 9600,
+            "is_enabled": 1,
+            "auto_verify": 0,
+        },
+    )
+
+    # Send real MLLP TCP packet to the running HL7 listener on test_port
     time.sleep(0.3)
-    with socket.create_connection(("127.0.0.1", 5100), timeout=5.0) as sock:
+    with socket.create_connection(("127.0.0.1", test_port), timeout=5.0) as sock:
         sock.sendall(MLLP_START + hl7_msg.encode("utf-8") + MLLP_END)
         ack = sock.recv(1024)
         assert b"MSA|AA|99" in ack
