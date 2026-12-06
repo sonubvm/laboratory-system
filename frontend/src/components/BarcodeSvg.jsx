@@ -40,7 +40,13 @@ export default function BarcodeSvg({ text = '0', height = 34, barWidth = 1.6 }) 
   });
 
   return (
-    <svg width={totalWidth} height={height} viewBox={`0 0 ${totalWidth} ${height}`} shapeRendering="crispEdges">
+    <svg
+      width={totalWidth}
+      height={height}
+      viewBox={`0 0 ${totalWidth} ${height}`}
+      shapeRendering="crispEdges"
+      style={{ maxWidth: '100%', height: 'auto' }}
+    >
       {rects}
     </svg>
   );

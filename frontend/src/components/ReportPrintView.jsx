@@ -59,7 +59,7 @@ export default function ReportPrintView({ report, settings, onBack }) {
             <div
               key={pageIdx}
               className="a4-page"
-              style={{ paddingTop: `${topGapMm}mm` }}
+              style={{ '--top-gap': `${topGapMm}mm` }}
             >
               <div>
                 {Boolean(settings?.show_lab_header) && (

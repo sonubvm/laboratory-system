@@ -403,7 +403,7 @@ table.data-table th {
   margin: 0 auto 20px auto;
   background: #fff;
   color: #000;
-  padding: 12mm 16mm 14mm 16mm;
+  padding: var(--top-gap, 30mm) 16mm 14mm 16mm;
   font-family: 'Times New Roman', Times, Georgia, serif;
   font-size: 12.5px;
   line-height: 1.35;
@@ -713,4 +713,41 @@ table.data-table th {
     padding: 8px;
     border-radius: 8px;
   }
+}
+
+@media screen and (max-width: 820px) {
+  .a4-page {
+    width: 100%;
+    min-height: auto;
+    padding: 16px 12px;
+    margin-bottom: 14px;
+    font-size: 12px;
+  }
+
+  .a4-patient-box {
+    grid-template-columns: 1fr;
+    gap: 2px;
+    font-size: 12px;
+  }
+
+  .a4-kv-row {
+    grid-template-columns: 96px 10px 1fr;
+  }
+
+  .a4-result-table {
+    table-layout: fixed;
+    font-size: 11px;
+  }
+
+  .a4-result-table th,
+  .a4-result-table td {
+    word-break: break-word;
+    padding: 4px 2px;
+  }
+
+  .a4-col-param { width: 34%; }
+  .a4-col-colon { width: 3%; }
+  .a4-col-res   { width: 18%; }
+  .a4-col-unit  { width: 17%; }
+  .a4-col-norm  { width: 28%; }
 }
