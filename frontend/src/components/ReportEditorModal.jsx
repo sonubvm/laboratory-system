@@ -33,6 +33,7 @@ export default function ReportEditorModal({
     notes: '',
   });
   const [selectedPanelIds, setSelectedPanelIds] = useState([]);
+  const [panelPrices, setPanelPrices] = useState({});
   const [panelStates, setPanelStates] = useState([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -63,6 +64,11 @@ export default function ReportEditorModal({
         notes: report.notes || '',
       });
       setSelectedPanelIds((report.panels || []).map((p) => p.panel_id));
+      const pMap = {};
+      (report.panels || []).forEach((p) => {
+        pMap[p.panel_id] = p.price_snapshot ?? 0;
+      });
+      setPanelPrices(pMap);
       setPanelStates(report.panels || []);
     } else {
       const today = new Date();
@@ -78,14 +84,19 @@ export default function ReportEditorModal({
         commission_percent: defaultDoc ? defaultDoc.commission_percent : 0,
       }));
       const defaultCbc = allPanels.find((p) => p.code === 'CBC');
-      if (defaultCbc) setSelectedPanelIds([defaultCbc.id]);
+      if (defaultCbc) {
+        setSelectedPanelIds([defaultCbc.id]);
+        setPanelPrices({ [defaultCbc.id]: Number(defaultCbc.price || 0) });
+      }
     }
   }, [report, allPanels, doctors]);
 
   const billingPreview = useMemo(() => {
     const gross = selectedPanelIds.reduce((sum, pid) => {
       const p = allPanels.find((x) => x.id === pid);
-      return sum + Number(p?.price || 0);
+      const custom = panelPrices[pid];
+      const val = custom !== undefined && custom !== '' ? Number(custom) : Number(p?.price || 0);
+      return sum + (Number.isFinite(val) ? val : 0);
     }, 0);
     const disc = Math.max(0, Math.min(gross, Number(form.discount_amount || 0)));
     const net = Math.max(0, gross - disc);
@@ -105,11 +116,26 @@ export default function ReportEditorModal({
       commRate: Math.round(commRate * 100) / 100,
       commAmt: Math.round(commAmt * 100) / 100,
     };
-  }, [selectedPanelIds, allPanels, form.discount_amount, form.paid_amount, form.paid_touched, form.doctor_id, form.commission_percent, doctors]);
+  }, [selectedPanelIds, panelPrices, allPanels, form.discount_amount, form.paid_amount, form.paid_touched, form.doctor_id, form.commission_percent, doctors]);
 
   const togglePanel = (pid) => {
+    const isRemoving = selectedPanelIds.includes(pid);
     setSelectedPanelIds((prev) =>
-      prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]
+      isRemoving ? prev.filter((id) => id !== pid) : [...prev, pid]
+    );
+    if (!isRemoving) {
+      const master = allPanels.find((x) => x.id === pid);
+      setPanelPrices((prev) => ({
+        ...prev,
+        [pid]: prev[pid] !== undefined ? prev[pid] : Number(master?.price || 0),
+      }));
+    }
+  };
+
+  const updateDynamicPanelPrice = (pid, val) => {
+    setPanelPrices((prev) => ({ ...prev, [pid]: val }));
+    setPanelStates((prev) =>
+      prev.map((p) => (p.panel_id === pid ? { ...p, price_snapshot: val === '' ? 0 : Number(val) } : p))
     );
   };
 
@@ -188,6 +214,7 @@ export default function ReportEditorModal({
         commission_percent: form.commission_percent !== '' ? Number(form.commission_percent) : null,
         status: newStatus || form.status,
         panel_ids: selectedPanelIds,
+        panel_prices: panelPrices,
         panels: panelStates,
         auto_calculate: autoCalculate,
       };
@@ -376,6 +403,38 @@ export default function ReportEditorModal({
                 );
               })}
             </div>
+
+            {selectedPanelIds.length > 0 && (
+              <div style={{ marginTop: 14, borderTop: '1px solid #e2e8f0', paddingTop: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                  Report-Wise Test Price Setting (Is patient ke liye rate change kar sakte hain):
+                </div>
+                <div className="form-grid">
+                  {selectedPanelIds.map((pid) => {
+                    const p = allPanels.find((x) => x.id === pid);
+                    if (!p) return null;
+                    const priceVal = panelPrices[pid] !== undefined ? panelPrices[pid] : Number(p.price || 0);
+                    return (
+                      <div key={pid} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, background: '#f8fafc', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>{p.name}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <span style={{ fontSize: 12 }}>₹</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            style={{ width: 85, padding: '4px 6px' }}
+                            value={priceVal}
+                            onChange={(e) => updateDynamicPanelPrice(pid, e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {!isNew && (
               <div style={{ marginTop: 10, fontSize: 12, color: '#64748b' }}>
                 Tip: Panel add/remove karne ke baad &quot;Save Changes&quot; dabayein taaki parameters aur bill update ho jayein.
@@ -384,7 +443,16 @@ export default function ReportEditorModal({
           </div>
 
           <div className="card billing-summary-box">
-            <h4 style={{ margin: '0 0 10px 0' }}>Billing &amp; Doctor Commission Calculation</h4>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+              <h4 style={{ margin: 0 }}>Billing &amp; Doctor Commission Calculation</h4>
+              <button
+                type="button"
+                className="btn secondary sm"
+                onClick={() => setForm((f) => ({ ...f, paid_amount: billingPreview.net, paid_touched: false }))}
+              >
+                Auto-Sync Paid = Net (₹{billingPreview.net.toFixed(0)})
+              </button>
+            </div>
             <div className="form-grid">
               <div>
                 <label>Test Gross Total (₹)</label>

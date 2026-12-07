@@ -615,11 +615,13 @@ def _add_panel_to_report_conn(
     age_years: float,
     page_group: Optional[int] = None,
     sort_order: int = 100,
+    custom_price: Optional[float] = None,
 ) -> int:
     p_row = conn.fetchone("SELECT * FROM test_panels WHERE id = ? AND user_id = ?", (panel_id, user_id))
     if not p_row:
         raise ValueError(f"Panel {panel_id} not found")
     pg = page_group if page_group is not None else (2 if p_row["page_break_before"] else 1)
+    price_val = round(float(custom_price), 2) if custom_price not in (None, "") else float(p_row.get("price") or 0.0)
     rp_id = conn.insert(
         """
         INSERT INTO report_panels (
@@ -631,7 +633,7 @@ def _add_panel_to_report_conn(
             report_id,
             panel_id,
             p_row["name"],
-            float(p_row.get("price") or 0.0),
+            price_val,
             p_row["default_specimen"],
             p_row["default_method"],
             p_row["interpretation_template"],
@@ -806,8 +808,19 @@ def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         panel_ids = data.get("panel_ids") or []
+        raw_prices = data.get("panel_prices") or {}
         for idx, pid in enumerate(panel_ids, start=1):
-            _add_panel_to_report_conn(conn, user_id, report_id, int(pid), sex, age_years, sort_order=idx * 10)
+            c_price = raw_prices.get(str(pid), raw_prices.get(pid))
+            _add_panel_to_report_conn(
+                conn,
+                user_id,
+                report_id,
+                int(pid),
+                sex,
+                age_years,
+                sort_order=idx * 10,
+                custom_price=float(c_price) if c_price not in (None, "") else None,
+            )
 
         paid_raw = data.get("paid_amount")
         billing = _compute_billing_conn(
@@ -904,6 +917,7 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
         )
 
         panels_changed = False
+        raw_prices = data.get("panel_prices") or {}
         if "panel_ids" in data and data["panel_ids"] is not None:
             wanted = [int(x) for x in data["panel_ids"]]
             current_rows = conn.fetchall("SELECT id, panel_id FROM report_panels WHERE report_id = ?", (report_id,))
@@ -913,32 +927,69 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
                     conn.execute("DELETE FROM report_panels WHERE id = ?", (rp_id,))
                     panels_changed = True
             for idx, pid in enumerate(wanted, start=1):
+                c_price = raw_prices.get(str(pid), raw_prices.get(pid))
                 if pid not in current_map:
-                    _add_panel_to_report_conn(conn, user_id, report_id, pid, sex, age_years, sort_order=idx * 10)
+                    _add_panel_to_report_conn(
+                        conn,
+                        user_id,
+                        report_id,
+                        pid,
+                        sex,
+                        age_years,
+                        sort_order=idx * 10,
+                        custom_price=float(c_price) if c_price not in (None, "") else None,
+                    )
                     panels_changed = True
+                elif c_price not in (None, ""):
+                    conn.execute(
+                        "UPDATE report_panels SET price_snapshot = ? WHERE id = ?",
+                        (round(float(c_price), 2), current_map[pid]),
+                    )
 
         for p_upd in data.get("panels", []):
             rp_id = p_upd.get("id")
             if not rp_id:
                 continue
-            conn.execute(
-                """
-                UPDATE report_panels SET
-                    specimen = ?, method = ?, interpretation = ?, comments = ?,
-                    reported_at = ?, page_group = ?
-                WHERE id = ? AND report_id = ?
-                """,
-                (
-                    p_upd.get("specimen", ""),
-                    p_upd.get("method", ""),
-                    p_upd.get("interpretation", ""),
-                    p_upd.get("comments", ""),
-                    p_upd.get("reported_at", now_display()),
-                    int(p_upd.get("page_group", 1)),
-                    rp_id,
-                    report_id,
-                ),
-            )
+            price_override = p_upd.get("price_snapshot")
+            if price_override not in (None, ""):
+                conn.execute(
+                    """
+                    UPDATE report_panels SET
+                        specimen = ?, method = ?, interpretation = ?, comments = ?,
+                        reported_at = ?, page_group = ?, price_snapshot = ?
+                    WHERE id = ? AND report_id = ?
+                    """,
+                    (
+                        p_upd.get("specimen", ""),
+                        p_upd.get("method", ""),
+                        p_upd.get("interpretation", ""),
+                        p_upd.get("comments", ""),
+                        p_upd.get("reported_at", now_display()),
+                        int(p_upd.get("page_group", 1)),
+                        round(float(price_override), 2),
+                        rp_id,
+                        report_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE report_panels SET
+                        specimen = ?, method = ?, interpretation = ?, comments = ?,
+                        reported_at = ?, page_group = ?
+                    WHERE id = ? AND report_id = ?
+                    """,
+                    (
+                        p_upd.get("specimen", ""),
+                        p_upd.get("method", ""),
+                        p_upd.get("interpretation", ""),
+                        p_upd.get("comments", ""),
+                        p_upd.get("reported_at", now_display()),
+                        int(p_upd.get("page_group", 1)),
+                        rp_id,
+                        report_id,
+                    ),
+                )
             for r_upd in p_upd.get("results", []):
                 rr_id = r_upd.get("id")
                 if not rr_id:

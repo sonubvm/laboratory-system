@@ -143,6 +143,25 @@ def test_doctor_commission_billing_pdf_and_backup(client: TestClient):
     assert rep2["paid_amount"] == 400.0
     assert rep2["commission_amount"] == 100.0
 
+    # Test per-report dynamic price override + master rate update
+    rep_custom = client.post(
+        "/api/reports",
+        headers=hdr,
+        json={
+            "patient_name": "CUSTOM RATE PT",
+            "age_value": 30,
+            "sex": "M",
+            "panel_ids": [cbc["id"]],
+            "panel_prices": {str(cbc["id"]): 300},
+        },
+    ).json()
+    assert rep_custom["gross_amount"] == 300.0
+    assert rep_custom["net_amount"] == 300.0
+    client.delete(f"/api/reports/{rep_custom['id']}", headers=hdr)
+
+    upd_p = client.put(f"/api/panels/{cbc['id']}", headers=hdr, json={**cbc, "price": 450}).json()
+    assert upd_p["price"] == 450.0
+
     # Verify Doctor-Wise Ledger & Commission Totals (2 patients, net 1000, comm 250)
     ledger = client.get(f"/api/doctors/{doc['id']}/ledger", headers=hdr).json()
     assert ledger["summary"]["total_patients"] == 2

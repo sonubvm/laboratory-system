@@ -4,6 +4,7 @@ import { api } from '../api';
 export default function TestMasterView({ panels, onRefresh }) {
   const [selectedId, setSelectedId] = useState(panels[0]?.id || null);
   const [showNewPanel, setShowNewPanel] = useState(false);
+  const [editingPanel, setEditingPanel] = useState(null);
   const [newPanel, setNewPanel] = useState({
     code: '',
     name: '',
@@ -251,7 +252,10 @@ export default function TestMasterView({ panels, onRefresh }) {
           {panels.map((p) => (
             <button
               key={p.id}
-              onClick={() => setSelectedId(p.id)}
+              onClick={() => {
+                setSelectedId(p.id);
+                setEditingPanel(null);
+              }}
               style={{
                 display: 'block',
                 width: '100%',
@@ -268,7 +272,7 @@ export default function TestMasterView({ panels, onRefresh }) {
             >
               <div>{p.name}</div>
               <div style={{ fontSize: 11, color: '#64748b' }}>
-                {p.code} • {p.parameters?.length || 0} parameters • {p.category}
+                {p.code} • {p.parameters?.length || 0} parameters • ₹{Number(p.price || 0)}
               </div>
             </button>
           ))}
@@ -277,25 +281,114 @@ export default function TestMasterView({ panels, onRefresh }) {
         {activePanel && (
           <div>
             <div className="card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
                 <div>
                   <h3 style={{ margin: 0 }}>{activePanel.name}</h3>
                   <span style={{ fontSize: 12, color: '#64748b' }}>
-                    Code: {activePanel.code} • Category: {activePanel.category} • Price: ₹{activePanel.price}
+                    Code: {activePanel.code} • Category: {activePanel.category} • Default Rate: <strong>₹{activePanel.price}</strong>
                   </span>
                 </div>
-                <button
-                  className="btn danger sm"
-                  onClick={async () => {
-                    if (window.confirm(`Delete test panel "${activePanel.name}"?`)) {
-                      await api.deletePanel(activePanel.id);
-                      await onRefresh();
-                    }
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn sm"
+                    onClick={() => setEditingPanel(editingPanel ? null : { ...activePanel })}
+                  >
+                    {editingPanel ? 'Cancel Edit' : 'Edit Rate & Test Info'}
+                  </button>
+                  <button
+                    className="btn danger sm"
+                    onClick={async () => {
+                      if (window.confirm(`Delete test panel "${activePanel.name}"?`)) {
+                        await api.deletePanel(activePanel.id);
+                        await onRefresh();
+                      }
+                    }}
+                  >
+                    Delete Panel
+                  </button>
+                </div>
+              </div>
+
+              {editingPanel && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    await api.updatePanel(activePanel.id, editingPanel);
+                    setEditingPanel(null);
+                    await onRefresh();
+                    setMsg(`Updated "${editingPanel.name}" (Rate: ₹${editingPanel.price})`);
+                  }}
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #cbd5e1',
+                    borderRadius: 8,
+                    padding: 12,
+                    marginBottom: 14,
                   }}
                 >
-                  Delete Panel
-                </button>
-              </div>
+                  <div className="form-grid">
+                    <div>
+                      <label>Default Test Price (₹) *</label>
+                      <input
+                        required
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={editingPanel.price}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, price: Number(e.target.value) })}
+                      />
+                    </div>
+                    <div>
+                      <label>Test Name *</label>
+                      <input
+                        required
+                        value={editingPanel.name}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, name: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label>Code *</label>
+                      <input
+                        required
+                        value={editingPanel.code}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, code: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label>Category</label>
+                      <input
+                        value={editingPanel.category}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, category: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 16, marginTop: 10, flexWrap: 'wrap' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        style={{ width: 'auto' }}
+                        checked={Boolean(editingPanel.page_break_before)}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, page_break_before: e.target.checked })}
+                      />
+                      Print on Separate Page
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        style={{ width: 'auto' }}
+                        checked={Boolean(editingPanel.show_unit_column)}
+                        onChange={(e) => setEditingPanel({ ...editingPanel, show_unit_column: e.target.checked })}
+                      />
+                      Show Unit Column
+                    </label>
+                  </div>
+                  <div style={{ marginTop: 10 }}>
+                    <button className="btn success sm" type="submit">
+                      Save Rate &amp; Details
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <div className="table-scroll">
               <table className="data-table">
