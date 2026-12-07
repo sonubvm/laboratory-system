@@ -751,3 +751,143 @@ table.data-table th {
   .a4-col-unit  { width: 17%; }
   .a4-col-norm  { width: 28%; }
 }
+
+/* ==================== AUTH, BILLING & RECEIPT ==================== */
+.auth-shell {
+  min-height: 100vh;
+  background: linear-gradient(135deg, #0b2545 0%, #1d4ed8 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.auth-card {
+  background: #fff;
+  width: min(440px, 100%);
+  border-radius: 14px;
+  padding: 24px;
+  box-shadow: 0 24px 50px rgba(0, 0, 0, 0.28);
+}
+
+.auth-header {
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.auth-logo {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 10px auto;
+  border-radius: 12px;
+  background: #0f4c81;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 16px;
+  letter-spacing: 1px;
+}
+
+.auth-header h1 {
+  margin: 0;
+  font-size: 20px;
+  color: #0f172a;
+}
+
+.auth-header p {
+  margin: 6px 0 0 0;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #f1f5f9;
+  padding: 4px;
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+
+.auth-tabs button {
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-weight: 600;
+  font-size: 13px;
+  color: #475569;
+  cursor: pointer;
+}
+
+.auth-tabs button.active {
+  background: #fff;
+  color: #0f4c81;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.auth-demo-box {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #e2e8f0;
+  text-align: center;
+}
+
+.billing-summary-box {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.receipt-sheet {
+  width: min(148mm, 100%);
+  margin: 0 auto;
+  background: #fff;
+  color: #000;
+  padding: 16px;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 13px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16);
+}
+
+.receipt-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 12px;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+.receipt-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+}
+
+.receipt-table th,
+.receipt-table td {
+  border-bottom: 1px solid #cbd5e1;
+  padding: 6px 4px;
+  text-align: left;
+}
+
+.receipt-totals {
+  max-width: 260px;
+  margin-left: auto;
+  font-size: 13px;
+}
+
+.receipt-totals > div {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+@media (max-width: 640px) {
+  .receipt-meta {
+    grid-template-columns: 1fr;
+  }
+}

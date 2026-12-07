@@ -1,4 +1,4 @@
-"""FastAPI main application: API routes, Machine Simulator, PDF export, and static React serving."""
+"""FastAPI main application: Multi-User Auth, LIS APIs, Doctor Commissions, Billing, Backup, and React UI."""
 
 from __future__ import annotations
 
@@ -6,37 +6,51 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.database import db_session, init_db
-from backend.logic import code128_svg, now_iso
+from backend.auth import (
+    create_session_token,
+    get_current_user,
+    hash_password,
+    revoke_session_token,
+    verify_password,
+)
+from backend.database import IS_POSTGRES, db_session, init_db
+from backend.logic import code128_svg, now_iso, today_iso
 from backend.machine_bridge.manager import bridge_manager, list_serial_ports
 from backend.machine_bridge.parsers import parse_astm_message, parse_hl7_message, parse_kv_message
 from backend.pdf_generator import generate_report_pdf
-from backend.seed import seed_all_if_empty
+from backend.seed import seed_all_if_empty, seed_starter_workspace_for_user
 from backend.services import (
     add_or_update_parameter,
     attach_machine_log_to_report,
-    create_doctor,
+    collect_report_due,
     create_panel,
     create_report,
+    delete_doctor,
     delete_panel,
     delete_parameter,
     delete_report,
+    export_user_backup,
+    get_billing_ledger,
+    get_doctor_ledger,
     get_report,
     get_report_by_lab_no,
     get_settings,
+    import_user_backup,
     ingest_machine_payload,
-    list_doctors,
+    list_doctors_with_summary,
     list_panels,
     list_reports,
+    record_doctor_payout,
     update_panel,
     update_report,
     update_settings,
+    upsert_doctor,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -54,7 +68,7 @@ async def lifespan(app: FastAPI):
         bridge_manager.stop_all()
 
 
-app = FastAPI(title="Dynamic Laboratory Information System (LIS)", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Dynamic Laboratory Management System (LIMS)", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,11 +79,39 @@ app.add_middleware(
 )
 
 
+class RegisterIn(BaseModel):
+    username: str
+    password: str
+    full_name: str
+    lab_name: str = "MY DIAGNOSTIC LABORATORY"
+    email: str = ""
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
 class DoctorIn(BaseModel):
+    id: Optional[int] = None
     name: str
     qualification: str = ""
     phone: str = ""
     hospital: str = ""
+    commission_percent: float = 20.0
+    commission_type: str = "PERCENT"
+
+
+class PayoutIn(BaseModel):
+    amount: float
+    payment_date: str = ""
+    payment_mode: str = "CASH"
+    notes: str = ""
+
+
+class CollectDueIn(BaseModel):
+    amount: float
+    payment_mode: str = "CASH"
 
 
 class MachineIn(BaseModel):
@@ -101,156 +143,354 @@ class AttachLogIn(BaseModel):
 
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
-    return {"ok": True, "service": "Dynamic LIS"}
+    return {
+        "ok": True,
+        "service": "Dynamic LIS",
+        "db_mode": "PostgreSQL (Persistent Cloud)" if IS_POSTGRES else "SQLite (Local)",
+    }
 
+
+# ==================== AUTHENTICATION ====================
+
+@app.post("/api/auth/register")
+def api_register(payload: RegisterIn) -> Dict[str, Any]:
+    uname = payload.username.strip().lower()
+    if len(uname) < 3:
+        raise HTTPException(status_code=400, detail="Username must be at least 3 characters")
+    if len(payload.password) < 4:
+        raise HTTPException(status_code=400, detail="Password must be at least 4 characters")
+
+    with db_session() as conn:
+        if conn.fetchone("SELECT id FROM users WHERE username = ?", (uname,)):
+            raise HTTPException(status_code=400, detail="Username already exists")
+        uid = conn.insert(
+            """
+            INSERT INTO users (username, email, full_name, lab_name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, 'LAB_OWNER', 1, ?)
+            """,
+            (
+                uname,
+                payload.email.strip(),
+                payload.full_name.strip(),
+                payload.lab_name.strip() or "MY DIAGNOSTIC LABORATORY",
+                hash_password(payload.password),
+                now_iso(),
+            ),
+        )
+        seed_starter_workspace_for_user(
+            conn,
+            uid,
+            lab_name=payload.lab_name.strip() or "MY DIAGNOSTIC LABORATORY",
+            email=payload.email.strip(),
+            seed_tcp_machines=False,
+        )
+        user = conn.fetchone("SELECT id, username, email, full_name, lab_name, role FROM users WHERE id = ?", (uid,))
+
+    token = create_session_token(uid)
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/login")
+def api_login(payload: LoginIn) -> Dict[str, Any]:
+    uname = payload.username.strip().lower()
+    with db_session() as conn:
+        row = conn.fetchone("SELECT * FROM users WHERE username = ? AND is_active = 1", (uname,))
+    if not row or not verify_password(payload.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = create_session_token(int(row["id"]))
+    user = {k: row[k] for k in ("id", "username", "email", "full_name", "lab_name", "role")}
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/logout")
+def api_logout(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    if authorization and authorization.lower().startswith("bearer "):
+        revoke_session_token(authorization.split(" ", 1)[1].strip())
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def api_me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return {"user": user, "db_mode": "PostgreSQL" if IS_POSTGRES else "SQLite"}
+
+
+# ==================== DASHBOARD ====================
 
 @app.get("/api/dashboard")
-def dashboard_stats() -> Dict[str, Any]:
+def dashboard_stats(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    uid = int(user["id"])
+    today = today_iso()
     with db_session() as conn:
-        total_reports = conn.execute("SELECT COUNT(*) FROM patients_reports").fetchone()[0]
-        pending_reports = conn.execute(
-            "SELECT COUNT(*) FROM patients_reports WHERE status IN ('PENDING', 'IN_PROGRESS')"
-        ).fetchone()[0]
-        verified_reports = conn.execute(
-            "SELECT COUNT(*) FROM patients_reports WHERE status IN ('VERIFIED', 'PRINTED', 'COMPLETED')"
-        ).fetchone()[0]
-        total_panels = conn.execute("SELECT COUNT(*) FROM test_panels WHERE is_active = 1").fetchone()[0]
-        unmatched_logs = conn.execute(
-            "SELECT COUNT(*) FROM machine_logs WHERE status = 'UNMATCHED'"
-        ).fetchone()[0]
-        recent_logs = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, machine_name, protocol, sample_id, status, received_at FROM machine_logs ORDER BY id DESC LIMIT 8"
-            ).fetchall()
-        ]
+        total_reports = int(conn.fetchscalar("SELECT COUNT(*) FROM patients_reports WHERE user_id = ?", (uid,), 0) or 0)
+        pending_reports = int(
+            conn.fetchscalar(
+                "SELECT COUNT(*) FROM patients_reports WHERE user_id = ? AND status IN ('PENDING', 'IN_PROGRESS')",
+                (uid,),
+                0,
+            ) or 0
+        )
+        verified_reports = int(
+            conn.fetchscalar(
+                "SELECT COUNT(*) FROM patients_reports WHERE user_id = ? AND status IN ('VERIFIED', 'PRINTED', 'COMPLETED')",
+                (uid,),
+                0,
+            ) or 0
+        )
+        total_panels = int(
+            conn.fetchscalar("SELECT COUNT(*) FROM test_panels WHERE user_id = ? AND is_active = 1", (uid,), 0) or 0
+        )
+        today_agg = conn.fetchone(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(net_amount), 0) AS today_net,
+                   COALESCE(SUM(paid_amount), 0) AS today_paid,
+                   COALESCE(SUM(due_amount), 0) AS today_due
+            FROM patients_reports
+            WHERE user_id = ? AND report_date_iso = ?
+            """,
+            (uid, today),
+        ) or {}
+        overall_agg = conn.fetchone(
+            """
+            SELECT COALESCE(SUM(net_amount), 0) AS all_net,
+                   COALESCE(SUM(paid_amount), 0) AS all_paid,
+                   COALESCE(SUM(due_amount), 0) AS all_due,
+                   COALESCE(SUM(commission_amount), 0) AS all_commission
+            FROM patients_reports
+            WHERE user_id = ?
+            """,
+            (uid,),
+        ) or {}
+        unmatched_logs = int(
+            conn.fetchscalar("SELECT COUNT(*) FROM machine_logs WHERE user_id = ? AND status = 'UNMATCHED'", (uid,), 0) or 0
+        )
+        recent_logs = conn.fetchall(
+            "SELECT id, machine_name, protocol, sample_id, status, received_at FROM machine_logs WHERE user_id = ? ORDER BY id DESC LIMIT 8",
+            (uid,),
+        )
     return {
         "total_reports": total_reports,
         "pending_reports": pending_reports,
         "verified_reports": verified_reports,
         "total_panels": total_panels,
+        "today_patients": int(today_agg.get("cnt") or 0),
+        "today_collection": round(float(today_agg.get("today_paid") or 0.0), 2),
+        "today_net": round(float(today_agg.get("today_net") or 0.0), 2),
+        "total_due": round(float(overall_agg.get("all_due") or 0.0), 2),
+        "total_revenue": round(float(overall_agg.get("all_net") or 0.0), 2),
+        "total_commission": round(float(overall_agg.get("all_commission") or 0.0), 2),
         "unmatched_logs": unmatched_logs,
-        "machines": bridge_manager.get_statuses(),
+        "machines": bridge_manager.get_statuses(user_id=uid),
         "recent_logs": recent_logs,
+        "db_mode": "PostgreSQL (Persistent)" if IS_POSTGRES else "SQLite (Local)",
     }
 
 
+# ==================== SETTINGS & BACKUP ====================
+
 @app.get("/api/settings")
-def api_get_settings() -> Dict[str, Any]:
-    return get_settings()
+def api_get_settings(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return get_settings(int(user["id"]))
 
 
 @app.put("/api/settings")
-def api_update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-    return update_settings(payload)
+def api_update_settings(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return update_settings(int(user["id"]), payload)
 
+
+@app.get("/api/backup/export")
+def api_export_backup(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return export_user_backup(int(user["id"]))
+
+
+@app.post("/api/backup/import")
+def api_import_backup(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return import_user_backup(int(user["id"]), payload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ==================== DOCTORS & COMMISSION LEDGER ====================
 
 @app.get("/api/doctors")
-def api_list_doctors() -> List[Dict[str, Any]]:
-    return list_doctors()
+def api_list_doctors(
+    from_date: str = "",
+    to_date: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    return list_doctors_with_summary(int(user["id"]), from_date=from_date, to_date=to_date)
 
 
 @app.post("/api/doctors")
-def api_create_doctor(payload: DoctorIn) -> Dict[str, Any]:
-    return create_doctor(payload.model_dump())
+def api_create_doctor(payload: DoctorIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return upsert_doctor(int(user["id"]), payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
-# --- Test Master ---
+@app.put("/api/doctors/{doctor_id}")
+def api_update_doctor(doctor_id: int, payload: DoctorIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    data = payload.model_dump()
+    data["id"] = doctor_id
+    return upsert_doctor(int(user["id"]), data)
+
+
+@app.delete("/api/doctors/{doctor_id}")
+def api_delete_doctor(doctor_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_doctor(int(user["id"]), doctor_id)
+    return {"ok": True}
+
+
+@app.get("/api/doctors/{doctor_id}/ledger")
+def api_doctor_ledger(
+    doctor_id: int,
+    from_date: str = "",
+    to_date: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    try:
+        return get_doctor_ledger(int(user["id"]), doctor_id, from_date=from_date, to_date=to_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/doctors/{doctor_id}/payouts")
+def api_record_payout(doctor_id: int, payload: PayoutIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return record_doctor_payout(int(user["id"]), doctor_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ==================== BILLING LEDGER ====================
+
+@app.get("/api/billing")
+def api_billing_ledger(
+    from_date: str = "",
+    to_date: str = "",
+    payment_mode: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return get_billing_ledger(int(user["id"]), from_date=from_date, to_date=to_date, payment_mode=payment_mode)
+
+
+# ==================== TEST MASTER ====================
 
 @app.get("/api/panels")
-def api_list_panels() -> List[Dict[str, Any]]:
-    return list_panels()
+def api_list_panels(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return list_panels(int(user["id"]))
 
 
 @app.post("/api/panels")
-def api_create_panel(payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_create_panel(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return create_panel(payload)
+        return create_panel(int(user["id"]), payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.put("/api/panels/{panel_id}")
-def api_update_panel(panel_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_update_panel(panel_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return update_panel(panel_id, payload)
+        return update_panel(int(user["id"]), panel_id, payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/panels/{panel_id}")
-def api_delete_panel(panel_id: int) -> Dict[str, Any]:
-    delete_panel(panel_id)
+def api_delete_panel(panel_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_panel(int(user["id"]), panel_id)
     return {"ok": True}
 
 
 @app.post("/api/panels/{panel_id}/parameters")
-def api_upsert_parameter(panel_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_upsert_parameter(panel_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return add_or_update_parameter(panel_id, payload)
+        return add_or_update_parameter(int(user["id"]), panel_id, payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/parameters/{param_id}")
-def api_delete_parameter(param_id: int) -> Dict[str, Any]:
-    delete_parameter(param_id)
+def api_delete_parameter(param_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_parameter(int(user["id"]), param_id)
     return {"ok": True}
 
 
-# --- Patient Reports ---
+# ==================== PATIENT REPORTS ====================
 
 @app.get("/api/reports")
-def api_list_reports(search: str = "", status: str = "") -> List[Dict[str, Any]]:
-    return list_reports(search=search, status=status)
+def api_list_reports(
+    search: str = "",
+    status: str = "",
+    from_date: str = "",
+    to_date: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    return list_reports(int(user["id"]), search=search, status=status, from_date=from_date, to_date=to_date)
 
 
 @app.post("/api/reports")
-def api_create_report(payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_create_report(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return create_report(payload)
+        return create_report(int(user["id"]), payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/reports/by-lab/{lab_no}")
-def api_get_report_by_lab(lab_no: str) -> Dict[str, Any]:
-    rep = get_report_by_lab_no(lab_no)
+def api_get_report_by_lab(lab_no: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    rep = get_report_by_lab_no(int(user["id"]), lab_no)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
     return rep
 
 
 @app.get("/api/reports/{report_id}")
-def api_get_report(report_id: int) -> Dict[str, Any]:
-    rep = get_report(report_id)
+def api_get_report(report_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    rep = get_report(int(user["id"]), report_id)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
     return rep
 
 
 @app.put("/api/reports/{report_id}")
-def api_update_report(report_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_update_report(report_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return update_report(report_id, payload)
+        return update_report(int(user["id"]), report_id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/reports/{report_id}/collect-due")
+def api_collect_due(report_id: int, payload: CollectDueIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return collect_report_due(int(user["id"]), report_id, payload.amount, payload.payment_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @app.delete("/api/reports/{report_id}")
-def api_delete_report(report_id: int) -> Dict[str, Any]:
-    delete_report(report_id)
+def api_delete_report(report_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_report(int(user["id"]), report_id)
     return {"ok": True}
 
 
 @app.get("/api/reports/{report_id}/pdf")
-def api_report_pdf(report_id: int, download: int = Query(0)) -> Response:
-    rep = get_report(report_id)
+def api_report_pdf(
+    report_id: int,
+    download: int = Query(0),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Response:
+    uid = int(user["id"])
+    rep = get_report(uid, report_id)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
-    settings = get_settings()
+    settings = get_settings(uid)
     pdf_bytes = generate_report_pdf(rep, settings)
     disp = "attachment" if download else "inline"
     safe_name = f"Report_LabNo_{rep['lab_no']}_{rep['patient_name'].replace(' ', '_')}.pdf"
@@ -266,25 +506,27 @@ def api_barcode_svg(text: str) -> Response:
     return Response(content=code128_svg(text), media_type="image/svg+xml")
 
 
-# --- Machines & Integration ---
+# ==================== MACHINES & INTEGRATION ====================
 
 @app.get("/api/machines")
-def api_list_machines() -> Dict[str, Any]:
+def api_list_machines(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     return {
-        "machines": bridge_manager.get_statuses(),
+        "machines": bridge_manager.get_statuses(user_id=int(user["id"])),
         "serial_ports": list_serial_ports(),
     }
 
 
 @app.post("/api/machines")
-def api_create_machine(payload: MachineIn) -> Dict[str, Any]:
+def api_create_machine(payload: MachineIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    uid = int(user["id"])
     with db_session() as conn:
-        cur = conn.execute(
+        mid = conn.insert(
             """
-            INSERT INTO machines (name, protocol, host, port, serial_port, baud_rate, is_enabled, auto_verify, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO machines (user_id, name, protocol, host, port, serial_port, baud_rate, is_enabled, auto_verify, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                uid,
                 payload.name.strip(),
                 payload.protocol.upper(),
                 payload.host.strip(),
@@ -296,20 +538,20 @@ def api_create_machine(payload: MachineIn) -> Dict[str, Any]:
                 now_iso(),
             ),
         )
-        mid = int(cur.lastrowid)
     bridge_manager.reload()
-    return {"id": mid, "machines": bridge_manager.get_statuses()}
+    return {"id": mid, "machines": bridge_manager.get_statuses(user_id=uid)}
 
 
 @app.put("/api/machines/{machine_id}")
-def api_update_machine(machine_id: int, payload: MachineIn) -> Dict[str, Any]:
+def api_update_machine(machine_id: int, payload: MachineIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    uid = int(user["id"])
     with db_session() as conn:
         conn.execute(
             """
             UPDATE machines SET
                 name = ?, protocol = ?, host = ?, port = ?, serial_port = ?,
                 baud_rate = ?, is_enabled = ?, auto_verify = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 payload.name.strip(),
@@ -321,74 +563,86 @@ def api_update_machine(machine_id: int, payload: MachineIn) -> Dict[str, Any]:
                 payload.is_enabled,
                 payload.auto_verify,
                 machine_id,
+                uid,
             ),
         )
     bridge_manager.reload()
-    return {"ok": True, "machines": bridge_manager.get_statuses()}
+    return {"ok": True, "machines": bridge_manager.get_statuses(user_id=uid)}
 
 
 @app.delete("/api/machines/{machine_id}")
-def api_delete_machine(machine_id: int) -> Dict[str, Any]:
+def api_delete_machine(machine_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     with db_session() as conn:
-        conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
+        conn.execute("DELETE FROM machines WHERE id = ? AND user_id = ?", (machine_id, int(user["id"])))
     bridge_manager.reload()
     return {"ok": True}
 
 
 @app.get("/api/machine-mappings")
-def api_list_mappings() -> List[Dict[str, Any]]:
+def api_list_mappings(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        rows = conn.execute(
+        return conn.fetchall(
             """
             SELECT mpm.*, tp.name AS parameter_name, tp.code AS parameter_code, pl.name AS panel_name, m.name AS machine_name
             FROM machine_param_mappings mpm
             JOIN test_parameters tp ON tp.id = mpm.parameter_id
             JOIN test_panels pl ON pl.id = tp.panel_id
             LEFT JOIN machines m ON m.id = mpm.machine_id
+            WHERE mpm.user_id = ?
             ORDER BY mpm.machine_code
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
+            """,
+            (int(user["id"]),),
+        )
 
 
 @app.post("/api/machine-mappings")
-def api_create_mapping(payload: MappingIn) -> Dict[str, Any]:
+def api_create_mapping(payload: MappingIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    uid = int(user["id"])
+    mcode = payload.machine_code.strip().upper()
     with db_session() as conn:
-        conn.execute("DELETE FROM machine_param_mappings WHERE machine_id IS ? AND machine_code = ?", (payload.machine_id, payload.machine_code.strip().upper()))
+        if payload.machine_id is None:
+            conn.execute(
+                "DELETE FROM machine_param_mappings WHERE user_id = ? AND machine_id IS NULL AND machine_code = ?",
+                (uid, mcode),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM machine_param_mappings WHERE user_id = ? AND machine_id = ? AND machine_code = ?",
+                (uid, payload.machine_id, mcode),
+            )
         conn.execute(
-            "INSERT INTO machine_param_mappings (machine_id, machine_code, parameter_id) VALUES (?, ?, ?)",
-            (payload.machine_id, payload.machine_code.strip().upper(), payload.parameter_id),
+            "INSERT INTO machine_param_mappings (user_id, machine_id, machine_code, parameter_id) VALUES (?, ?, ?, ?)",
+            (uid, payload.machine_id, mcode, payload.parameter_id),
         )
     return {"ok": True}
 
 
 @app.delete("/api/machine-mappings/{mapping_id}")
-def api_delete_mapping(mapping_id: int) -> Dict[str, Any]:
+def api_delete_mapping(mapping_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     with db_session() as conn:
-        conn.execute("DELETE FROM machine_param_mappings WHERE id = ?", (mapping_id,))
+        conn.execute("DELETE FROM machine_param_mappings WHERE id = ? AND user_id = ?", (mapping_id, int(user["id"])))
     return {"ok": True}
 
 
 @app.get("/api/machine-logs")
-def api_list_machine_logs(limit: int = 50) -> List[Dict[str, Any]]:
+def api_list_machine_logs(limit: int = 50, user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        rows = conn.execute(
-            "SELECT * FROM machine_logs ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return conn.fetchall(
+            "SELECT * FROM machine_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (int(user["id"]), limit),
+        )
 
 
 @app.post("/api/machine-logs/{log_id}/attach")
-def api_attach_log(log_id: int, payload: AttachLogIn) -> Dict[str, Any]:
+def api_attach_log(log_id: int, payload: AttachLogIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return attach_machine_log_to_report(log_id, payload.lab_no)
+        return attach_machine_log_to_report(int(user["id"]), log_id, payload.lab_no)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/machines/simulate")
-def api_simulate_machine(payload: MachineSimulateIn) -> Dict[str, Any]:
-    """Ingest a simulated or pasted HL7, ASTM, or Key-Value packet directly into the LIS."""
+def api_simulate_machine(payload: MachineSimulateIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     proto = payload.protocol.upper()
     if "HL7" in proto:
         parsed = parse_hl7_message(payload.raw_payload)
@@ -397,6 +651,7 @@ def api_simulate_machine(payload: MachineSimulateIn) -> Dict[str, Any]:
     else:
         parsed = parse_kv_message(payload.raw_payload)
     return ingest_machine_payload(
+        user_id=int(user["id"]),
         machine_id=None,
         machine_name=payload.machine_name,
         protocol=f"{proto}_SIM",
@@ -406,7 +661,6 @@ def api_simulate_machine(payload: MachineSimulateIn) -> Dict[str, Any]:
     )
 
 
-# Serve production React build if available
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():

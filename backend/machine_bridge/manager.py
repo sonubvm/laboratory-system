@@ -140,6 +140,7 @@ class MachineWorker:
                         raw_str = frame.decode("utf-8", errors="replace")
                         parsed = parse_hl7_message(raw_str)
                         ingest_machine_payload(
+                            user_id=int(self.cfg.get("user_id") or 1),
                             machine_id=self.cfg["id"],
                             machine_name=self.cfg["name"],
                             protocol="HL7_TCP",
@@ -154,6 +155,7 @@ class MachineWorker:
                         buf.clear()
                         parsed = parse_hl7_message(raw_str)
                         ingest_machine_payload(
+                            user_id=int(self.cfg.get("user_id") or 1),
                             machine_id=self.cfg["id"],
                             machine_name=self.cfg["name"],
                             protocol="HL7_TCP",
@@ -249,6 +251,7 @@ class MachineWorker:
         else:
             parsed = parse_kv_message(raw_text)
         ingest_machine_payload(
+            user_id=int(self.cfg.get("user_id") or 1),
             machine_id=self.cfg["id"],
             machine_name=self.cfg["name"],
             protocol=proto,
@@ -272,7 +275,7 @@ class MachineBridgeManager:
             self._workers.clear()
 
             with db_session() as conn:
-                rows = conn.execute("SELECT * FROM machines WHERE is_enabled = 1 ORDER BY id").fetchall()
+                rows = conn.fetchall("SELECT * FROM machines WHERE is_enabled = 1 ORDER BY id")
                 for row in rows:
                     cfg = dict(row)
                     w = MachineWorker(cfg)
@@ -285,9 +288,12 @@ class MachineBridgeManager:
                 w.stop()
             self._workers.clear()
 
-    def get_statuses(self) -> List[Dict[str, Any]]:
+    def get_statuses(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with db_session() as conn:
-            machines = [dict(r) for r in conn.execute("SELECT * FROM machines ORDER BY id").fetchall()]
+            if user_id is not None:
+                machines = conn.fetchall("SELECT * FROM machines WHERE user_id = ? ORDER BY id", (user_id,))
+            else:
+                machines = conn.fetchall("SELECT * FROM machines ORDER BY id")
         with self._lock:
             for m in machines:
                 w = self._workers.get(m["id"])

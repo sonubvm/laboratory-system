@@ -1,20 +1,21 @@
-"""Service layer for Test Master, Patient Reports, Reference Range evaluation, and Machine Ingestion."""
+"""Multi-user service layer: Settings, Doctors & Commissions, Billing, Reports, Backup, and Machine Ingestion."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-from backend.database import db_session
+from backend.database import DBWrapper, db_session
 from backend.logic import (
     age_to_years,
+    display_to_iso_date,
     evaluate_formula,
     evaluate_result,
     now_display,
     now_iso,
     pick_reference_range,
     today_display,
+    today_iso,
 )
 
 
@@ -27,102 +28,276 @@ def _format_numeric_value(val: str, pad_zero: int = 0) -> str:
     return s
 
 
-def get_settings() -> Dict[str, Any]:
+# ==================== LAB SETTINGS (PER USER) ====================
+
+def get_settings(user_id: int) -> Dict[str, Any]:
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM lab_settings WHERE id = 1").fetchone()
-        return dict(row) if row else {}
+        row = conn.fetchone("SELECT * FROM lab_settings WHERE user_id = ?", (user_id,))
+        return row or {}
 
 
-def update_settings(data: Dict[str, Any]) -> Dict[str, Any]:
+def update_settings(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     allowed = {
         "lab_name", "tagline", "address", "phone", "email",
         "pathologist_name", "pathologist_qual", "technician_name",
         "use_letterhead_gap", "letterhead_top_mm", "show_lab_header",
-        "show_barcode", "show_signatures", "next_lab_no",
+        "show_barcode", "show_signatures", "next_lab_no", "receipt_footer",
     }
     updates = {k: v for k, v in data.items() if k in allowed}
     if not updates:
-        return get_settings()
+        return get_settings(user_id)
     cols = ", ".join(f"{k} = ?" for k in updates.keys())
-    vals = list(updates.values())
+    vals = list(updates.values()) + [user_id]
     with db_session() as conn:
-        conn.execute(f"UPDATE lab_settings SET {cols} WHERE id = 1", vals)
-    return get_settings()
+        conn.execute(f"UPDATE lab_settings SET {cols} WHERE user_id = ?", vals)
+        if "lab_name" in updates and str(updates["lab_name"]).strip():
+            conn.execute("UPDATE users SET lab_name = ? WHERE id = ?", (str(updates["lab_name"]).strip(), user_id))
+    return get_settings(user_id)
 
 
-def list_doctors() -> List[Dict[str, Any]]:
+# ==================== DOCTORS & COMMISSION LEDGER ====================
+
+def list_doctors(user_id: int) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        rows = conn.execute("SELECT * FROM doctors WHERE is_active = 1 ORDER BY name").fetchall()
-        return [dict(r) for r in rows]
+        return conn.fetchall(
+            "SELECT * FROM doctors WHERE user_id = ? AND is_active = 1 ORDER BY name",
+            (user_id,),
+        )
 
 
-def create_doctor(data: Dict[str, Any]) -> Dict[str, Any]:
+def upsert_doctor(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    name = (data.get("name") or "").strip().upper()
+    if not name:
+        raise ValueError("Doctor name is required")
+    qual = (data.get("qualification") or "").strip()
+    phone = (data.get("phone") or "").strip()
+    hosp = (data.get("hospital") or "").strip()
+    comm_pct = round(float(data.get("commission_percent") if data.get("commission_percent") not in (None, "") else 20.0), 2)
+    comm_type = (data.get("commission_type") or "PERCENT").strip().upper()
+    if comm_type not in ("PERCENT", "FIXED"):
+        comm_type = "PERCENT"
+
     with db_session() as conn:
-        conn.execute(
+        doc_id = data.get("id")
+        if doc_id:
+            conn.execute(
+                """
+                UPDATE doctors SET name = ?, qualification = ?, phone = ?, hospital = ?,
+                    commission_percent = ?, commission_type = ?, is_active = 1
+                WHERE id = ? AND user_id = ?
+                """,
+                (name, qual, phone, hosp, comm_pct, comm_type, int(doc_id), user_id),
+            )
+            row = conn.fetchone("SELECT * FROM doctors WHERE id = ? AND user_id = ?", (int(doc_id), user_id))
+            return row or {}
+
+        existing = conn.fetchone("SELECT * FROM doctors WHERE user_id = ? AND name = ?", (user_id, name))
+        if existing:
+            conn.execute(
+                """
+                UPDATE doctors SET qualification = ?, phone = ?, hospital = ?,
+                    commission_percent = ?, commission_type = ?, is_active = 1
+                WHERE id = ?
+                """,
+                (qual, phone, hosp, comm_pct, comm_type, existing["id"]),
+            )
+            return conn.fetchone("SELECT * FROM doctors WHERE id = ?", (existing["id"],)) or {}
+
+        new_id = conn.insert(
             """
-            INSERT INTO doctors (name, qualification, phone, hospital, is_active)
-            VALUES (?, ?, ?, ?, 1)
-            ON CONFLICT(name) DO UPDATE SET
-                qualification = excluded.qualification,
-                phone = excluded.phone,
-                hospital = excluded.hospital,
-                is_active = 1
+            INSERT INTO doctors (user_id, name, qualification, phone, hospital, commission_percent, commission_type, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (user_id, name, qual, phone, hosp, comm_pct, comm_type),
+        )
+        return conn.fetchone("SELECT * FROM doctors WHERE id = ?", (new_id,)) or {}
+
+
+def delete_doctor(user_id: int, doctor_id: int) -> None:
+    with db_session() as conn:
+        conn.execute("UPDATE doctors SET is_active = 0 WHERE id = ? AND user_id = ?", (doctor_id, user_id))
+
+
+def list_doctors_with_summary(user_id: int, from_date: str = "", to_date: str = "") -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        docs = conn.fetchall(
+            "SELECT * FROM doctors WHERE user_id = ? AND is_active = 1 ORDER BY name",
+            (user_id,),
+        )
+        out: List[Dict[str, Any]] = []
+        for d in docs:
+            q = """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(gross_amount), 0) AS total_gross,
+                       COALESCE(SUM(discount_amount), 0) AS total_discount,
+                       COALESCE(SUM(net_amount), 0) AS total_net,
+                       COALESCE(SUM(paid_amount), 0) AS total_paid,
+                       COALESCE(SUM(due_amount), 0) AS total_due,
+                       COALESCE(SUM(commission_amount), 0) AS total_commission
+                FROM patients_reports
+                WHERE user_id = ? AND (doctor_id = ? OR (doctor_id IS NULL AND UPPER(ref_doctor) = ?))
+            """
+            params: List[Any] = [user_id, d["id"], d["name"].upper()]
+            if from_date.strip():
+                q += " AND report_date_iso >= ?"
+                params.append(from_date.strip())
+            if to_date.strip():
+                q += " AND report_date_iso <= ?"
+                params.append(to_date.strip())
+            agg = conn.fetchone(q, params) or {}
+
+            pq = "SELECT COALESCE(SUM(amount), 0) AS paid_out FROM doctor_payouts WHERE user_id = ? AND doctor_id = ?"
+            p_params: List[Any] = [user_id, d["id"]]
+            if from_date.strip():
+                pq += " AND payment_date >= ?"
+                p_params.append(from_date.strip())
+            if to_date.strip():
+                pq += " AND payment_date <= ?"
+                p_params.append(to_date.strip())
+            paid_out = float(conn.fetchscalar(pq, p_params, 0.0) or 0.0)
+
+            tot_comm = round(float(agg.get("total_commission") or 0.0), 2)
+            out.append({
+                **d,
+                "total_patients": int(agg.get("cnt") or 0),
+                "total_gross": round(float(agg.get("total_gross") or 0.0), 2),
+                "total_discount": round(float(agg.get("total_discount") or 0.0), 2),
+                "total_net": round(float(agg.get("total_net") or 0.0), 2),
+                "total_paid_by_patients": round(float(agg.get("total_paid") or 0.0), 2),
+                "total_due_by_patients": round(float(agg.get("total_due") or 0.0), 2),
+                "total_commission": tot_comm,
+                "total_payouts": round(paid_out, 2),
+                "balance_payable": round(tot_comm - paid_out, 2),
+            })
+        return out
+
+
+def get_doctor_ledger(user_id: int, doctor_id: int, from_date: str = "", to_date: str = "") -> Dict[str, Any]:
+    with db_session() as conn:
+        doc = conn.fetchone("SELECT * FROM doctors WHERE id = ? AND user_id = ?", (doctor_id, user_id))
+        if not doc:
+            raise ValueError("Doctor not found")
+
+        q = """
+            SELECT * FROM patients_reports
+            WHERE user_id = ? AND (doctor_id = ? OR (doctor_id IS NULL AND UPPER(ref_doctor) = ?))
+        """
+        params: List[Any] = [user_id, doctor_id, doc["name"].upper()]
+        if from_date.strip():
+            q += " AND report_date_iso >= ?"
+            params.append(from_date.strip())
+        if to_date.strip():
+            q += " AND report_date_iso <= ?"
+            params.append(to_date.strip())
+        q += " ORDER BY report_date_iso DESC, id DESC"
+
+        reports = conn.fetchall(q, params)
+        for rep in reports:
+            rps = conn.fetchall(
+                "SELECT panel_name_snapshot, price_snapshot FROM report_panels WHERE report_id = ? ORDER BY sort_order, id",
+                (rep["id"],),
+            )
+            rep["tests"] = [r["panel_name_snapshot"] for r in rps]
+
+        pq = "SELECT * FROM doctor_payouts WHERE user_id = ? AND doctor_id = ?"
+        p_params: List[Any] = [user_id, doctor_id]
+        if from_date.strip():
+            pq += " AND payment_date >= ?"
+            p_params.append(from_date.strip())
+        if to_date.strip():
+            pq += " AND payment_date <= ?"
+            p_params.append(to_date.strip())
+        pq += " ORDER BY payment_date DESC, id DESC"
+        payouts = conn.fetchall(pq, p_params)
+
+        total_gross = round(sum(float(r.get("gross_amount") or 0) for r in reports), 2)
+        total_discount = round(sum(float(r.get("discount_amount") or 0) for r in reports), 2)
+        total_net = round(sum(float(r.get("net_amount") or 0) for r in reports), 2)
+        total_paid = round(sum(float(r.get("paid_amount") or 0) for r in reports), 2)
+        total_due = round(sum(float(r.get("due_amount") or 0) for r in reports), 2)
+        total_commission = round(sum(float(r.get("commission_amount") or 0) for r in reports), 2)
+        total_payouts = round(sum(float(p.get("amount") or 0) for p in payouts), 2)
+
+        return {
+            "doctor": doc,
+            "reports": reports,
+            "payouts": payouts,
+            "summary": {
+                "total_patients": len(reports),
+                "total_gross": total_gross,
+                "total_discount": total_discount,
+                "total_net": total_net,
+                "total_paid": total_paid,
+                "total_due": total_due,
+                "total_commission": total_commission,
+                "total_payouts": total_payouts,
+                "balance_payable": round(total_commission - total_payouts, 2),
+            },
+        }
+
+
+def record_doctor_payout(user_id: int, doctor_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    amount = round(float(data.get("amount") or 0), 2)
+    if amount <= 0:
+        raise ValueError("Payout amount must be greater than 0")
+    with db_session() as conn:
+        doc = conn.fetchone("SELECT id FROM doctors WHERE id = ? AND user_id = ?", (doctor_id, user_id))
+        if not doc:
+            raise ValueError("Doctor not found")
+        pid = conn.insert(
+            """
+            INSERT INTO doctor_payouts (user_id, doctor_id, amount, payment_date, payment_mode, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                data["name"].strip().upper(),
-                data.get("qualification", "").strip(),
-                data.get("phone", "").strip(),
-                data.get("hospital", "").strip(),
+                user_id,
+                doctor_id,
+                amount,
+                (data.get("payment_date") or today_iso()).strip(),
+                (data.get("payment_mode") or "CASH").strip().upper(),
+                (data.get("notes") or "").strip(),
+                now_iso(),
             ),
         )
-        row = conn.execute("SELECT * FROM doctors WHERE name = ?", (data["name"].strip().upper(),)).fetchone()
-        return dict(row)
+        return conn.fetchone("SELECT * FROM doctor_payouts WHERE id = ?", (pid,)) or {}
 
 
-def list_panels(include_inactive: bool = False) -> List[Dict[str, Any]]:
+# ==================== TEST MASTER (PER USER) ====================
+
+def list_panels(user_id: int, include_inactive: bool = False) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        where = "" if include_inactive else "WHERE is_active = 1"
-        panels = [
-            dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM test_panels {where} ORDER BY sort_order, id"
-            ).fetchall()
-        ]
+        where = "WHERE user_id = ?" if include_inactive else "WHERE user_id = ? AND is_active = 1"
+        panels = conn.fetchall(f"SELECT * FROM test_panels {where} ORDER BY sort_order, id", (user_id,))
         for panel in panels:
-            params = [
-                dict(p)
-                for p in conn.execute(
-                    "SELECT * FROM test_parameters WHERE panel_id = ? AND is_active = 1 ORDER BY sort_order, id",
-                    (panel["id"],),
-                ).fetchall()
-            ]
+            params = conn.fetchall(
+                "SELECT * FROM test_parameters WHERE panel_id = ? AND is_active = 1 ORDER BY sort_order, id",
+                (panel["id"],),
+            )
             for param in params:
                 try:
                     param["options"] = json.loads(param.get("options_json") or "[]")
                 except Exception:
                     param["options"] = []
-                param["reference_ranges"] = [
-                    dict(rr)
-                    for rr in conn.execute(
-                        "SELECT * FROM reference_ranges WHERE parameter_id = ? ORDER BY id",
-                        (param["id"],),
-                    ).fetchall()
-                ]
+                param["reference_ranges"] = conn.fetchall(
+                    "SELECT * FROM reference_ranges WHERE parameter_id = ? ORDER BY id",
+                    (param["id"],),
+                )
             panel["parameters"] = params
         return panels
 
 
-def create_panel(data: Dict[str, Any]) -> Dict[str, Any]:
+def create_panel(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
-        cur = conn.execute(
+        panel_id = conn.insert(
             """
             INSERT INTO test_panels (
-                code, name, category, price, has_specimen_line, default_specimen, default_method,
+                user_id, code, name, category, price, has_specimen_line, default_specimen, default_method,
                 has_interpretation, interpretation_template, comments_text, end_of_report_text,
                 show_unit_column, page_break_before, sort_order, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
+                user_id,
                 data["code"].strip().upper(),
                 data["name"].strip(),
                 data.get("category", "General").strip(),
@@ -139,13 +314,12 @@ def create_panel(data: Dict[str, Any]) -> Dict[str, Any]:
                 int(data.get("sort_order", 100)),
             ),
         )
-        panel_id = int(cur.lastrowid)
         for idx, p in enumerate(data.get("parameters", []), start=1):
             _upsert_parameter_conn(conn, panel_id, p, default_sort=idx * 10)
-    return next(p for p in list_panels(include_inactive=True) if p["id"] == panel_id)
+    return next(p for p in list_panels(user_id, include_inactive=True) if p["id"] == panel_id)
 
 
-def update_panel(panel_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+def update_panel(user_id: int, panel_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
         conn.execute(
             """
@@ -155,7 +329,7 @@ def update_panel(panel_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 has_interpretation = ?, interpretation_template = ?, comments_text = ?,
                 end_of_report_text = ?, show_unit_column = ?, page_break_before = ?,
                 sort_order = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 data["code"].strip().upper(),
@@ -173,13 +347,14 @@ def update_panel(panel_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 int(bool(data.get("page_break_before", False))),
                 int(data.get("sort_order", 100)),
                 panel_id,
+                user_id,
             ),
         )
-    return next(p for p in list_panels(include_inactive=True) if p["id"] == panel_id)
+    return next(p for p in list_panels(user_id, include_inactive=True) if p["id"] == panel_id)
 
 
 def _upsert_parameter_conn(
-    conn: sqlite3.Connection, panel_id: int, p: Dict[str, Any], default_sort: int = 100
+    conn: DBWrapper, panel_id: int, p: Dict[str, Any], default_sort: int = 100
 ) -> int:
     param_id = p.get("id")
     opts_json = json.dumps(p.get("options", []))
@@ -211,7 +386,7 @@ def _upsert_parameter_conn(
             ),
         )
     else:
-        cur = conn.execute(
+        param_id = conn.insert(
             """
             INSERT INTO test_parameters (
                 panel_id, code, name, group_header, unit, input_type, options_json,
@@ -236,7 +411,6 @@ def _upsert_parameter_conn(
                 int(p.get("sort_order", default_sort)),
             ),
         )
-        param_id = int(cur.lastrowid)
 
     if "reference_ranges" in p:
         conn.execute("DELETE FROM reference_ranges WHERE parameter_id = ?", (param_id,))
@@ -264,40 +438,48 @@ def _upsert_parameter_conn(
     return int(param_id)
 
 
-def add_or_update_parameter(panel_id: int, p: Dict[str, Any]) -> Dict[str, Any]:
+def add_or_update_parameter(user_id: int, panel_id: int, p: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
+        own = conn.fetchone("SELECT id FROM test_panels WHERE id = ? AND user_id = ?", (panel_id, user_id))
+        if not own:
+            raise ValueError("Panel not found")
         _upsert_parameter_conn(conn, panel_id, p)
-    return next(pl for pl in list_panels(include_inactive=True) if pl["id"] == panel_id)
+    return next(pl for pl in list_panels(user_id, include_inactive=True) if pl["id"] == panel_id)
 
 
-def delete_parameter(param_id: int) -> None:
+def delete_parameter(user_id: int, param_id: int) -> None:
     with db_session() as conn:
-        conn.execute("UPDATE test_parameters SET is_active = 0 WHERE id = ?", (param_id,))
-
-
-def delete_panel(panel_id: int) -> None:
-    with db_session() as conn:
-        conn.execute("UPDATE test_panels SET is_active = 0 WHERE id = ?", (panel_id,))
-
-
-def _hydrate_report(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
-    rep = dict(row)
-    panels = [
-        dict(rp)
-        for rp in conn.execute(
+        conn.execute(
             """
-            SELECT rp.*, tp.has_specimen_line, tp.has_interpretation, tp.show_unit_column, tp.end_of_report_text
-            FROM report_panels rp
-            JOIN test_panels tp ON tp.id = rp.panel_id
-            WHERE rp.report_id = ?
-            ORDER BY rp.page_group, rp.sort_order, rp.id
+            UPDATE test_parameters SET is_active = 0
+            WHERE id = ? AND panel_id IN (SELECT id FROM test_panels WHERE user_id = ?)
             """,
-            (rep["id"],),
-        ).fetchall()
-    ]
+            (param_id, user_id),
+        )
+
+
+def delete_panel(user_id: int, panel_id: int) -> None:
+    with db_session() as conn:
+        conn.execute("UPDATE test_panels SET is_active = 0 WHERE id = ? AND user_id = ?", (panel_id, user_id))
+
+
+# ==================== PATIENT REPORTS, BILLING & COMMISSION ====================
+
+def _hydrate_report(conn: DBWrapper, row: Dict[str, Any]) -> Dict[str, Any]:
+    rep = dict(row)
+    panels = conn.fetchall(
+        """
+        SELECT rp.*, tp.has_specimen_line, tp.has_interpretation, tp.show_unit_column, tp.end_of_report_text
+        FROM report_panels rp
+        JOIN test_panels tp ON tp.id = rp.panel_id
+        WHERE rp.report_id = ?
+        ORDER BY rp.page_group, rp.sort_order, rp.id
+        """,
+        (rep["id"],),
+    )
     for rp in panels:
         results = []
-        for rr in conn.execute(
+        for rr in conn.fetchall(
             """
             SELECT rr.*, tp.input_type, tp.options_json, tp.formula, tp.decimal_places, tp.pad_zero
             FROM report_results rr
@@ -306,7 +488,7 @@ def _hydrate_report(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any
             ORDER BY rr.sort_order, rr.id
             """,
             (rp["id"],),
-        ).fetchall():
+        ):
             d = dict(rr)
             try:
                 d["options"] = json.loads(d.get("options_json") or "[]")
@@ -318,10 +500,17 @@ def _hydrate_report(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any
     return rep
 
 
-def list_reports(search: str = "", status: str = "") -> List[Dict[str, Any]]:
+def list_reports(
+    user_id: int,
+    search: str = "",
+    status: str = "",
+    from_date: str = "",
+    to_date: str = "",
+    payment_mode: str = "",
+) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        query = "SELECT * FROM patients_reports WHERE 1=1"
-        params: List[Any] = []
+        query = "SELECT * FROM patients_reports WHERE user_id = ?"
+        params: List[Any] = [user_id]
         if search.strip():
             like = f"%{search.strip()}%"
             query += " AND (lab_no LIKE ? OR patient_name LIKE ? OR ref_doctor LIKE ? OR phone LIKE ?)"
@@ -329,48 +518,51 @@ def list_reports(search: str = "", status: str = "") -> List[Dict[str, Any]]:
         if status.strip():
             query += " AND status = ?"
             params.append(status.strip().upper())
-        query += " ORDER BY id DESC LIMIT 200"
-        rows = conn.execute(query, params).fetchall()
-        reports = []
-        for r in rows:
-            d = dict(r)
-            p_names = conn.execute(
-                "SELECT panel_name_snapshot FROM report_panels WHERE report_id = ? ORDER BY sort_order, id",
+        if from_date.strip():
+            query += " AND report_date_iso >= ?"
+            params.append(from_date.strip())
+        if to_date.strip():
+            query += " AND report_date_iso <= ?"
+            params.append(to_date.strip())
+        if payment_mode.strip():
+            query += " AND payment_mode = ?"
+            params.append(payment_mode.strip().upper())
+        query += " ORDER BY id DESC LIMIT 300"
+        rows = conn.fetchall(query, params)
+        for d in rows:
+            p_rows = conn.fetchall(
+                "SELECT panel_name_snapshot, price_snapshot FROM report_panels WHERE report_id = ? ORDER BY sort_order, id",
                 (d["id"],),
-            ).fetchall()
-            d["panel_names"] = [x[0] for x in p_names]
-            reports.append(d)
-        return reports
+            )
+            d["panel_names"] = [x["panel_name_snapshot"] for x in p_rows]
+        return rows
 
 
-def get_report(report_id: int) -> Optional[Dict[str, Any]]:
+def get_report(user_id: int, report_id: int) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM patients_reports WHERE id = ?", (report_id,)).fetchone()
+        row = conn.fetchone("SELECT * FROM patients_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
         if not row:
             return None
         return _hydrate_report(conn, row)
 
 
-def get_report_by_lab_no(lab_no: str) -> Optional[Dict[str, Any]]:
+def get_report_by_lab_no(user_id: int, lab_no: str) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM patients_reports WHERE lab_no = ?", (lab_no.strip(),)).fetchone()
+        row = conn.fetchone("SELECT * FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, lab_no.strip()))
         if not row:
             return None
         return _hydrate_report(conn, row)
 
 
 def _evaluate_panel_results_conn(
-    conn: sqlite3.Connection,
+    conn: DBWrapper,
     report_id: int,
     sex: str,
     age_years: float,
     recompute_formulas: bool = False,
 ) -> None:
-    """Re-evaluate reference ranges, abnormal flags, and optional formulas across a report."""
-    panels = conn.execute("SELECT * FROM report_panels WHERE report_id = ?", (report_id,)).fetchall()
-    # Build global code -> value map across report for cross-parameter formulas
     values_by_code: Dict[str, str] = {}
-    all_rows = conn.execute(
+    all_rows = conn.fetchall(
         """
         SELECT rr.*, tp.formula, tp.decimal_places, tp.pad_zero, tp.show_normal_range
         FROM report_results rr
@@ -379,7 +571,7 @@ def _evaluate_panel_results_conn(
         WHERE rp.report_id = ?
         """,
         (report_id,),
-    ).fetchall()
+    )
     for row in all_rows:
         if row["parameter_code"]:
             values_by_code[row["parameter_code"]] = row["result_value"] or ""
@@ -397,18 +589,12 @@ def _evaluate_panel_results_conn(
         is_abn = False
         flag = ""
         if row["parameter_id"]:
-            ranges = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM reference_ranges WHERE parameter_id = ?", (row["parameter_id"],)
-                ).fetchall()
-            ]
+            ranges = conn.fetchall(
+                "SELECT * FROM reference_ranges WHERE parameter_id = ?", (row["parameter_id"],)
+            )
             picked = pick_reference_range(ranges, sex, age_years)
             if picked:
-                if row["show_normal_range"] in (1, None):
-                    norm_text = picked["display_text"]
-                else:
-                    norm_text = ""
+                norm_text = picked["display_text"] if row["show_normal_range"] in (1, None) else ""
                 is_abn, flag = evaluate_result(val, picked)
         conn.execute(
             """
@@ -421,7 +607,8 @@ def _evaluate_panel_results_conn(
 
 
 def _add_panel_to_report_conn(
-    conn: sqlite3.Connection,
+    conn: DBWrapper,
+    user_id: int,
     report_id: int,
     panel_id: int,
     sex: str,
@@ -429,21 +616,22 @@ def _add_panel_to_report_conn(
     page_group: Optional[int] = None,
     sort_order: int = 100,
 ) -> int:
-    p_row = conn.execute("SELECT * FROM test_panels WHERE id = ?", (panel_id,)).fetchone()
+    p_row = conn.fetchone("SELECT * FROM test_panels WHERE id = ? AND user_id = ?", (panel_id, user_id))
     if not p_row:
         raise ValueError(f"Panel {panel_id} not found")
     pg = page_group if page_group is not None else (2 if p_row["page_break_before"] else 1)
-    rp_cur = conn.execute(
+    rp_id = conn.insert(
         """
         INSERT INTO report_panels (
-            report_id, panel_id, panel_name_snapshot, specimen, method,
+            report_id, panel_id, panel_name_snapshot, price_snapshot, specimen, method,
             interpretation, comments, reported_at, page_group, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             report_id,
             panel_id,
             p_row["name"],
+            float(p_row.get("price") or 0.0),
             p_row["default_specimen"],
             p_row["default_method"],
             p_row["interpretation_template"],
@@ -453,16 +641,12 @@ def _add_panel_to_report_conn(
             sort_order,
         ),
     )
-    rp_id = int(rp_cur.lastrowid)
-    params = conn.execute(
+    params = conn.fetchall(
         "SELECT * FROM test_parameters WHERE panel_id = ? AND is_active = 1 ORDER BY sort_order, id",
         (panel_id,),
-    ).fetchall()
+    )
     for param in params:
-        ranges = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM reference_ranges WHERE parameter_id = ?", (param["id"],)).fetchall()
-        ]
+        ranges = conn.fetchall("SELECT * FROM reference_ranges WHERE parameter_id = ?", (param["id"],))
         picked = pick_reference_range(ranges, sex, age_years)
         val = param["default_value"] or ""
         is_abn, flag = evaluate_result(val, picked)
@@ -492,64 +676,177 @@ def _add_panel_to_report_conn(
     return rp_id
 
 
-def create_report(data: Dict[str, Any]) -> Dict[str, Any]:
+def _resolve_doctor_conn(
+    conn: DBWrapper, user_id: int, doctor_id: Optional[int], ref_doctor: str
+) -> tuple[Optional[int], str, float, str]:
+    """Return (doctor_id, ref_doctor_name, default_comm_val, comm_type)."""
+    doc_row = None
+    if doctor_id:
+        doc_row = conn.fetchone("SELECT * FROM doctors WHERE id = ? AND user_id = ?", (int(doctor_id), user_id))
+    clean_name = (ref_doctor or "").strip().upper()
+    if not doc_row and clean_name:
+        doc_row = conn.fetchone("SELECT * FROM doctors WHERE user_id = ? AND name = ?", (user_id, clean_name))
+        if not doc_row:
+            new_doc_id = conn.insert(
+                "INSERT INTO doctors (user_id, name, commission_percent, commission_type, is_active) VALUES (?, ?, ?, 'PERCENT', 1)",
+                (user_id, clean_name, 0.0 if clean_name == "SELF" else 20.0),
+            )
+            doc_row = conn.fetchone("SELECT * FROM doctors WHERE id = ?", (new_doc_id,))
+
+    if doc_row:
+        return (
+            int(doc_row["id"]),
+            doc_row["name"],
+            float(doc_row.get("commission_percent") or 0.0),
+            (doc_row.get("commission_type") or "PERCENT").upper(),
+        )
+    return None, (clean_name or "SELF"), 0.0, "PERCENT"
+
+
+def _compute_billing_conn(
+    conn: DBWrapper,
+    report_id: int,
+    *,
+    discount_amount: float,
+    paid_amount: Optional[float],
+    commission_percent: float,
+    commission_type: str,
+    payment_mode: str,
+) -> Dict[str, Any]:
+    gross = float(
+        conn.fetchscalar(
+            "SELECT COALESCE(SUM(price_snapshot), 0) FROM report_panels WHERE report_id = ?",
+            (report_id,),
+            0.0,
+        )
+        or 0.0
+    )
+    gross = round(gross, 2)
+    disc = round(max(0.0, min(gross, float(discount_amount or 0.0))), 2)
+    net = round(max(0.0, gross - disc), 2)
+    paid = net if paid_amount is None else round(max(0.0, float(paid_amount)), 2)
+    due = round(max(0.0, net - paid), 2)
+
+    comm_pct = round(max(0.0, float(commission_percent or 0.0)), 2)
+    if commission_type == "FIXED":
+        comm_amt = round(comm_pct if net > 0 else 0.0, 2)
+    else:
+        comm_amt = round((net * comm_pct) / 100.0, 2)
+
+    mode = (payment_mode or ("DUE" if due > 0 and paid == 0 else "CASH")).strip().upper()
+    return {
+        "gross_amount": gross,
+        "discount_amount": disc,
+        "net_amount": net,
+        "paid_amount": paid,
+        "due_amount": due,
+        "payment_mode": mode,
+        "commission_percent": comm_pct,
+        "commission_amount": comm_amt,
+    }
+
+
+def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     now = now_iso()
     with db_session() as conn:
         lab_no = (data.get("lab_no") or "").strip()
         if not lab_no:
-            s_row = conn.execute("SELECT next_lab_no FROM lab_settings WHERE id = 1").fetchone()
-            next_no = int(s_row["next_lab_no"]) if s_row else 19
-            while conn.execute("SELECT 1 FROM patients_reports WHERE lab_no = ?", (str(next_no),)).fetchone():
+            s_row = conn.fetchone("SELECT next_lab_no FROM lab_settings WHERE user_id = ?", (user_id,))
+            next_no = int(s_row["next_lab_no"]) if s_row else 1
+            while conn.fetchone("SELECT 1 AS ok FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, str(next_no))):
                 next_no += 1
             lab_no = str(next_no)
-            conn.execute("UPDATE lab_settings SET next_lab_no = ? WHERE id = 1", (next_no + 1,))
+            conn.execute("UPDATE lab_settings SET next_lab_no = ? WHERE user_id = ?", (next_no + 1, user_id))
 
         sex = (data.get("sex") or "M").strip().upper()
         age_val = float(data.get("age_value") or 0)
         age_unit = (data.get("age_unit") or "YEAR").strip().upper()
         age_years = age_to_years(age_val, age_unit)
 
-        ref_doc = (data.get("ref_doctor") or "SELF").strip().upper()
-        if ref_doc:
-            conn.execute("INSERT OR IGNORE INTO doctors (name) VALUES (?)", (ref_doc,))
+        doc_id, ref_doc_name, doc_comm_pct, doc_comm_type = _resolve_doctor_conn(
+            conn, user_id, data.get("doctor_id"), data.get("ref_doctor", "SELF")
+        )
+        comm_pct = (
+            float(data["commission_percent"])
+            if data.get("commission_percent") not in (None, "")
+            else doc_comm_pct
+        )
 
-        cur = conn.execute(
+        coll_date = data.get("collection_date") or today_display()
+        rep_date = data.get("reported_date") or now_display()
+        iso_date = display_to_iso_date(coll_date)
+
+        report_id = conn.insert(
             """
             INSERT INTO patients_reports (
-                lab_no, patient_name, age_value, age_unit, sex, phone, ref_doctor,
-                collection_date, reported_date, status, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                user_id, lab_no, patient_name, age_value, age_unit, sex, phone, address,
+                doctor_id, ref_doctor, collection_date, reported_date, report_date_iso,
+                status, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                user_id,
                 lab_no,
                 data["patient_name"].strip().upper(),
                 age_val,
                 age_unit,
                 sex,
                 data.get("phone", "").strip(),
-                ref_doc,
-                data.get("collection_date") or today_display(),
-                data.get("reported_date") or now_display(),
+                data.get("address", "").strip(),
+                doc_id,
+                ref_doc_name,
+                coll_date,
+                rep_date,
+                iso_date,
                 data.get("status", "PENDING"),
                 data.get("notes", ""),
                 now,
                 now,
             ),
         )
-        report_id = int(cur.lastrowid)
 
         panel_ids = data.get("panel_ids") or []
         for idx, pid in enumerate(panel_ids, start=1):
-            _add_panel_to_report_conn(conn, report_id, int(pid), sex, age_years, sort_order=idx * 10)
+            _add_panel_to_report_conn(conn, user_id, report_id, int(pid), sex, age_years, sort_order=idx * 10)
 
-        row = conn.execute("SELECT * FROM patients_reports WHERE id = ?", (report_id,)).fetchone()
+        paid_raw = data.get("paid_amount")
+        billing = _compute_billing_conn(
+            conn,
+            report_id,
+            discount_amount=float(data.get("discount_amount") or 0.0),
+            paid_amount=float(paid_raw) if paid_raw not in (None, "") else None,
+            commission_percent=comm_pct,
+            commission_type=doc_comm_type,
+            payment_mode=data.get("payment_mode", "CASH"),
+        )
+        conn.execute(
+            """
+            UPDATE patients_reports SET
+                gross_amount = ?, discount_amount = ?, net_amount = ?, paid_amount = ?, due_amount = ?,
+                payment_mode = ?, commission_percent = ?, commission_amount = ?
+            WHERE id = ?
+            """,
+            (
+                billing["gross_amount"],
+                billing["discount_amount"],
+                billing["net_amount"],
+                billing["paid_amount"],
+                billing["due_amount"],
+                billing["payment_mode"],
+                billing["commission_percent"],
+                billing["commission_amount"],
+                report_id,
+            ),
+        )
+
+        row = conn.fetchone("SELECT * FROM patients_reports WHERE id = ?", (report_id,))
         return _hydrate_report(conn, row)
 
 
-def update_report(report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     now = now_iso()
     with db_session() as conn:
-        existing = conn.execute("SELECT * FROM patients_reports WHERE id = ?", (report_id,)).fetchone()
+        existing = conn.fetchone("SELECT * FROM patients_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
         if not existing:
             raise ValueError("Report not found")
 
@@ -558,17 +855,32 @@ def update_report(report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
         age_unit = (data.get("age_unit", existing["age_unit"]) or "YEAR").strip().upper()
         age_years = age_to_years(age_val, age_unit)
 
-        ref_doc = (data.get("ref_doctor", existing["ref_doctor"]) or "SELF").strip().upper()
-        if ref_doc:
-            conn.execute("INSERT OR IGNORE INTO doctors (name) VALUES (?)", (ref_doc,))
+        doc_id, ref_doc_name, doc_comm_pct, doc_comm_type = _resolve_doctor_conn(
+            conn,
+            user_id,
+            data.get("doctor_id", existing.get("doctor_id")),
+            data.get("ref_doctor", existing["ref_doctor"]),
+        )
+        comm_pct = (
+            float(data["commission_percent"])
+            if data.get("commission_percent") not in (None, "")
+            else (
+                doc_comm_pct
+                if data.get("doctor_id") != existing.get("doctor_id") or data.get("ref_doctor", existing["ref_doctor"]).upper() != existing["ref_doctor"].upper()
+                else float(existing.get("commission_percent") or doc_comm_pct)
+            )
+        )
+
+        coll_date = data.get("collection_date", existing["collection_date"])
+        iso_date = display_to_iso_date(coll_date)
 
         conn.execute(
             """
             UPDATE patients_reports SET
                 lab_no = ?, patient_name = ?, age_value = ?, age_unit = ?, sex = ?,
-                phone = ?, ref_doctor = ?, collection_date = ?, reported_date = ?,
-                status = ?, notes = ?, updated_at = ?
-            WHERE id = ?
+                phone = ?, address = ?, doctor_id = ?, ref_doctor = ?, collection_date = ?,
+                reported_date = ?, report_date_iso = ?, status = ?, notes = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 (data.get("lab_no", existing["lab_no"]) or "").strip(),
@@ -577,31 +889,34 @@ def update_report(report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 age_unit,
                 sex,
                 (data.get("phone", existing["phone"]) or "").strip(),
-                ref_doc,
-                data.get("collection_date", existing["collection_date"]),
+                (data.get("address", existing.get("address", "")) or "").strip(),
+                doc_id,
+                ref_doc_name,
+                coll_date,
                 data.get("reported_date", existing["reported_date"]),
+                iso_date,
                 data.get("status", existing["status"]),
                 data.get("notes", existing["notes"]),
                 now,
                 report_id,
+                user_id,
             ),
         )
 
-        # Sync selected panels if panel_ids supplied
+        panels_changed = False
         if "panel_ids" in data and data["panel_ids"] is not None:
             wanted = [int(x) for x in data["panel_ids"]]
-            current_rows = conn.execute(
-                "SELECT id, panel_id FROM report_panels WHERE report_id = ?", (report_id,)
-            ).fetchall()
+            current_rows = conn.fetchall("SELECT id, panel_id FROM report_panels WHERE report_id = ?", (report_id,))
             current_map = {r["panel_id"]: r["id"] for r in current_rows}
             for curr_pid, rp_id in current_map.items():
                 if curr_pid not in wanted:
                     conn.execute("DELETE FROM report_panels WHERE id = ?", (rp_id,))
+                    panels_changed = True
             for idx, pid in enumerate(wanted, start=1):
                 if pid not in current_map:
-                    _add_panel_to_report_conn(conn, report_id, pid, sex, age_years, sort_order=idx * 10)
+                    _add_panel_to_report_conn(conn, user_id, report_id, pid, sex, age_years, sort_order=idx * 10)
+                    panels_changed = True
 
-        # Update panel metadata & result values if supplied
         for p_upd in data.get("panels", []):
             rp_id = p_upd.get("id")
             if not rp_id:
@@ -642,6 +957,44 @@ def update_report(report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                     ),
                 )
 
+        # Recompute billing & commission cleanly
+        disc_val = float(data["discount_amount"]) if data.get("discount_amount") not in (None, "") else float(existing.get("discount_amount") or 0.0)
+        if data.get("paid_amount") not in (None, ""):
+            paid_val: Optional[float] = float(data["paid_amount"])
+        elif panels_changed and float(existing.get("due_amount") or 0.0) == 0.0:
+            paid_val = None  # Auto-adjust paid when fully paid and panels updated
+        else:
+            paid_val = float(existing.get("paid_amount") or 0.0)
+
+        billing = _compute_billing_conn(
+            conn,
+            report_id,
+            discount_amount=disc_val,
+            paid_amount=paid_val,
+            commission_percent=comm_pct,
+            commission_type=doc_comm_type,
+            payment_mode=data.get("payment_mode", existing.get("payment_mode", "CASH")),
+        )
+        conn.execute(
+            """
+            UPDATE patients_reports SET
+                gross_amount = ?, discount_amount = ?, net_amount = ?, paid_amount = ?, due_amount = ?,
+                payment_mode = ?, commission_percent = ?, commission_amount = ?
+            WHERE id = ?
+            """,
+            (
+                billing["gross_amount"],
+                billing["discount_amount"],
+                billing["net_amount"],
+                billing["paid_amount"],
+                billing["due_amount"],
+                billing["payment_mode"],
+                billing["commission_percent"],
+                billing["commission_amount"],
+                report_id,
+            ),
+        )
+
         _evaluate_panel_results_conn(
             conn,
             report_id,
@@ -650,17 +1003,72 @@ def update_report(report_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
             recompute_formulas=bool(data.get("auto_calculate", False)),
         )
 
-        row = conn.execute("SELECT * FROM patients_reports WHERE id = ?", (report_id,)).fetchone()
+        row = conn.fetchone("SELECT * FROM patients_reports WHERE id = ?", (report_id,))
         return _hydrate_report(conn, row)
 
 
-def delete_report(report_id: int) -> None:
+def collect_report_due(user_id: int, report_id: int, amount: float, payment_mode: str = "CASH") -> Dict[str, Any]:
     with db_session() as conn:
-        conn.execute("DELETE FROM patients_reports WHERE id = ?", (report_id,))
+        rep = conn.fetchone("SELECT * FROM patients_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
+        if not rep:
+            raise ValueError("Report not found")
+        new_paid = round(float(rep.get("paid_amount") or 0.0) + max(0.0, float(amount)), 2)
+        net = float(rep.get("net_amount") or 0.0)
+        new_due = round(max(0.0, net - new_paid), 2)
+        conn.execute(
+            "UPDATE patients_reports SET paid_amount = ?, due_amount = ?, payment_mode = ?, updated_at = ? WHERE id = ?",
+            (new_paid, new_due, payment_mode.strip().upper(), now_iso(), report_id),
+        )
+        return _hydrate_report(conn, conn.fetchone("SELECT * FROM patients_reports WHERE id = ?", (report_id,)) or {})
 
+
+def delete_report(user_id: int, report_id: int) -> None:
+    with db_session() as conn:
+        conn.execute("DELETE FROM patients_reports WHERE id = ? AND user_id = ?", (report_id, user_id))
+
+
+def get_billing_ledger(
+    user_id: int, from_date: str = "", to_date: str = "", payment_mode: str = ""
+) -> Dict[str, Any]:
+    reports = list_reports(user_id, from_date=from_date, to_date=to_date, payment_mode=payment_mode)
+    by_mode: Dict[str, float] = {"CASH": 0.0, "UPI": 0.0, "CARD": 0.0, "MIXED": 0.0, "DUE": 0.0}
+    total_gross = 0.0
+    total_discount = 0.0
+    total_net = 0.0
+    total_paid = 0.0
+    total_due = 0.0
+    total_commission = 0.0
+    for r in reports:
+        total_gross += float(r.get("gross_amount") or 0.0)
+        total_discount += float(r.get("discount_amount") or 0.0)
+        total_net += float(r.get("net_amount") or 0.0)
+        total_paid += float(r.get("paid_amount") or 0.0)
+        total_due += float(r.get("due_amount") or 0.0)
+        total_commission += float(r.get("commission_amount") or 0.0)
+        pm = (r.get("payment_mode") or "CASH").upper()
+        by_mode[pm] = round(by_mode.get(pm, 0.0) + float(r.get("paid_amount") or 0.0), 2)
+
+    return {
+        "reports": reports,
+        "summary": {
+            "count": len(reports),
+            "total_gross": round(total_gross, 2),
+            "total_discount": round(total_discount, 2),
+            "total_net": round(total_net, 2),
+            "total_paid": round(total_paid, 2),
+            "total_due": round(total_due, 2),
+            "total_commission": round(total_commission, 2),
+            "net_after_commission": round(total_net - total_commission, 2),
+            "by_payment_mode": by_mode,
+        },
+    }
+
+
+# ==================== MACHINE INGESTION (PER USER) ====================
 
 def ingest_machine_payload(
     *,
+    user_id: int,
     machine_id: Optional[int],
     machine_name: str,
     protocol: str,
@@ -668,7 +1076,6 @@ def ingest_machine_payload(
     raw_payload: str,
     parsed_results: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Match incoming machine results to a patient report by Lab No. / Sample ID and auto-populate values."""
     now = now_iso()
     sid = (sample_id or "").strip()
     matched_report_id: Optional[int] = None
@@ -678,36 +1085,40 @@ def ingest_machine_payload(
 
     with db_session() as conn:
         if sid:
-            rep = conn.execute(
-                "SELECT * FROM patients_reports WHERE lab_no = ?", (sid,)
-            ).fetchone()
+            rep = conn.fetchone(
+                "SELECT * FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, sid)
+            )
             if rep:
                 matched_report_id = int(rep["id"])
                 sex = (rep["sex"] or "M").upper()
                 age_years = age_to_years(float(rep["age_value"]), rep["age_unit"])
 
-                # Build mapping dictionary: machine_code -> parameter_id
                 code_to_param_id: Dict[str, int] = {}
-                global_maps = conn.execute(
-                    "SELECT machine_code, parameter_id FROM machine_param_mappings WHERE machine_id IS NULL"
-                ).fetchall()
-                for m in global_maps:
+                for m in conn.fetchall(
+                    "SELECT machine_code, parameter_id FROM machine_param_mappings WHERE user_id = ? AND machine_id IS NULL",
+                    (user_id,),
+                ):
                     code_to_param_id[m["machine_code"].upper()] = int(m["parameter_id"])
                 if machine_id:
-                    spec_maps = conn.execute(
-                        "SELECT machine_code, parameter_id FROM machine_param_mappings WHERE machine_id = ?",
-                        (machine_id,),
-                    ).fetchall()
-                    for m in spec_maps:
+                    for m in conn.fetchall(
+                        "SELECT machine_code, parameter_id FROM machine_param_mappings WHERE user_id = ? AND machine_id = ?",
+                        (user_id, machine_id),
+                    ):
                         code_to_param_id[m["machine_code"].upper()] = int(m["parameter_id"])
 
-                # Also map directly by test_parameters.machine_code and test_parameters.code
-                for tp in conn.execute("SELECT id, code, machine_code FROM test_parameters WHERE is_active = 1").fetchall():
+                for tp in conn.fetchall(
+                    """
+                    SELECT tp.id, tp.code, tp.machine_code
+                    FROM test_parameters tp
+                    JOIN test_panels pl ON pl.id = tp.panel_id
+                    WHERE pl.user_id = ? AND tp.is_active = 1
+                    """,
+                    (user_id,),
+                ):
                     if tp["machine_code"]:
                         code_to_param_id.setdefault(tp["machine_code"].upper(), int(tp["id"]))
                     code_to_param_id.setdefault(tp["code"].upper(), int(tp["id"]))
 
-                # Ensure required panels exist on the report if machine sends params for an unselected panel
                 mapped_param_vals: Dict[int, str] = {}
                 for mcode, val in parsed_results.items():
                     pid = code_to_param_id.get(mcode.strip().upper())
@@ -715,17 +1126,18 @@ def ingest_machine_payload(
                         mapped_param_vals[pid] = val
 
                 if mapped_param_vals:
-                    existing_rps = conn.execute(
+                    existing_rps = conn.fetchall(
                         "SELECT id, panel_id FROM report_panels WHERE report_id = ?", (matched_report_id,)
-                    ).fetchall()
+                    )
                     existing_panel_ids = {r["panel_id"] for r in existing_rps}
-                    param_panel_rows = conn.execute(
-                        f"SELECT id, panel_id FROM test_parameters WHERE id IN ({','.join('?' for _ in mapped_param_vals)})",
+                    placeholders = ",".join("?" for _ in mapped_param_vals)
+                    param_panel_rows = conn.fetchall(
+                        f"SELECT id, panel_id FROM test_parameters WHERE id IN ({placeholders})",
                         list(mapped_param_vals.keys()),
-                    ).fetchall()
+                    )
                     for pp in param_panel_rows:
                         if pp["panel_id"] not in existing_panel_ids:
-                            _add_panel_to_report_conn(conn, matched_report_id, pp["panel_id"], sex, age_years)
+                            _add_panel_to_report_conn(conn, user_id, matched_report_id, pp["panel_id"], sex, age_years)
                             existing_panel_ids.add(pp["panel_id"])
 
                     for param_id, val in mapped_param_vals.items():
@@ -739,7 +1151,7 @@ def ingest_machine_payload(
                             """,
                             (str(val), machine_name, param_id, matched_report_id),
                         )
-                        applied_count += cur.rowcount
+                        applied_count += cur.rowcount or 0
 
                     _evaluate_panel_results_conn(conn, matched_report_id, sex, age_years, recompute_formulas=True)
                     new_status = "IN_PROGRESS" if rep["status"] == "PENDING" else rep["status"]
@@ -758,14 +1170,15 @@ def ingest_machine_payload(
             status = "ERROR"
             error_message = "Sample ID / Lab No. missing in analyzer packet"
 
-        log_cur = conn.execute(
+        log_id = conn.insert(
             """
             INSERT INTO machine_logs (
-                machine_id, machine_name, protocol, sample_id, raw_payload,
+                user_id, machine_id, machine_name, protocol, sample_id, raw_payload,
                 parsed_json, matched_report_id, status, error_message, received_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                user_id,
                 machine_id,
                 machine_name,
                 protocol,
@@ -778,7 +1191,6 @@ def ingest_machine_payload(
                 now,
             ),
         )
-        log_id = int(log_cur.lastrowid)
 
     return {
         "log_id": log_id,
@@ -791,13 +1203,14 @@ def ingest_machine_payload(
     }
 
 
-def attach_machine_log_to_report(log_id: int, lab_no: str) -> Dict[str, Any]:
+def attach_machine_log_to_report(user_id: int, log_id: int, lab_no: str) -> Dict[str, Any]:
     with db_session() as conn:
-        log = conn.execute("SELECT * FROM machine_logs WHERE id = ?", (log_id,)).fetchone()
+        log = conn.fetchone("SELECT * FROM machine_logs WHERE id = ? AND user_id = ?", (log_id, user_id))
         if not log:
             raise ValueError("Machine log not found")
         parsed = json.loads(log["parsed_json"] or "{}")
     return ingest_machine_payload(
+        user_id=user_id,
         machine_id=log["machine_id"],
         machine_name=log["machine_name"] or "Manual Attach",
         protocol=log["protocol"] or "MANUAL",
@@ -805,3 +1218,136 @@ def attach_machine_log_to_report(log_id: int, lab_no: str) -> Dict[str, Any]:
         raw_payload=log["raw_payload"],
         parsed_results=parsed,
     )
+
+
+# ==================== FULL BACKUP & RESTORE (PER USER) ====================
+
+def export_user_backup(user_id: int) -> Dict[str, Any]:
+    with db_session() as conn:
+        settings = conn.fetchone("SELECT * FROM lab_settings WHERE user_id = ?", (user_id,)) or {}
+        doctors = conn.fetchall("SELECT * FROM doctors WHERE user_id = ?", (user_id,))
+        payouts = conn.fetchall("SELECT * FROM doctor_payouts WHERE user_id = ?", (user_id,))
+        panels = list_panels(user_id, include_inactive=True)
+        reports = [
+            _hydrate_report(conn, r)
+            for r in conn.fetchall("SELECT * FROM patients_reports WHERE user_id = ? ORDER BY id", (user_id,))
+        ]
+    return {
+        "version": 2,
+        "exported_at": now_iso(),
+        "settings": settings,
+        "doctors": doctors,
+        "doctor_payouts": payouts,
+        "panels": panels,
+        "reports": reports,
+    }
+
+
+def import_user_backup(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Restore settings, doctors, and reports safely for a user."""
+    if payload.get("settings"):
+        update_settings(user_id, payload["settings"])
+
+    restored_doctors = 0
+    restored_reports = 0
+    with db_session() as conn:
+        old_doc_to_new: Dict[int, int] = {}
+        for d in payload.get("doctors", []):
+            name = (d.get("name") or "").strip().upper()
+            if not name:
+                continue
+            existing = conn.fetchone("SELECT id FROM doctors WHERE user_id = ? AND name = ?", (user_id, name))
+            if existing:
+                old_doc_to_new[int(d["id"])] = int(existing["id"])
+            else:
+                nid = conn.insert(
+                    """
+                    INSERT INTO doctors (user_id, name, qualification, phone, hospital, commission_percent, commission_type, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (user_id, name, d.get("qualification", ""), d.get("phone", ""), d.get("hospital", ""), float(d.get("commission_percent", 20.0)), d.get("commission_type", "PERCENT")),
+                )
+                old_doc_to_new[int(d["id"])] = nid
+                restored_doctors += 1
+
+        # Map panel code -> local panel_id
+        local_panels = {
+            p["code"]: p
+            for p in conn.fetchall("SELECT * FROM test_panels WHERE user_id = ?", (user_id,))
+        }
+        for r in payload.get("reports", []):
+            lab_no = str(r.get("lab_no") or "").strip()
+            if not lab_no:
+                continue
+            if conn.fetchone("SELECT id FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, lab_no)):
+                continue
+            new_doc_id = old_doc_to_new.get(r.get("doctor_id")) if r.get("doctor_id") else None
+            rep_id = conn.insert(
+                """
+                INSERT INTO patients_reports (
+                    user_id, lab_no, patient_name, age_value, age_unit, sex, phone, address,
+                    doctor_id, ref_doctor, collection_date, reported_date, report_date_iso,
+                    status, gross_amount, discount_amount, net_amount, paid_amount, due_amount,
+                    payment_mode, commission_percent, commission_amount, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id, lab_no, r.get("patient_name", ""), r.get("age_value", 0), r.get("age_unit", "YEAR"),
+                    r.get("sex", "M"), r.get("phone", ""), r.get("address", ""), new_doc_id,
+                    r.get("ref_doctor", "SELF"), r.get("collection_date", today_display()),
+                    r.get("reported_date", now_display()), r.get("report_date_iso") or today_iso(),
+                    r.get("status", "PENDING"), float(r.get("gross_amount", 0)), float(r.get("discount_amount", 0)),
+                    float(r.get("net_amount", 0)), float(r.get("paid_amount", 0)), float(r.get("due_amount", 0)),
+                    r.get("payment_mode", "CASH"), float(r.get("commission_percent", 0)),
+                    float(r.get("commission_amount", 0)), r.get("notes", ""),
+                    r.get("created_at", now_iso()), now_iso(),
+                ),
+            )
+            for rp in r.get("panels", []):
+                # Match by panel name or code
+                matched_p = next(
+                    (lp for lp in local_panels.values() if lp["name"] == rp.get("panel_name_snapshot")),
+                    None,
+                )
+                if not matched_p:
+                    continue
+                new_rp_id = conn.insert(
+                    """
+                    INSERT INTO report_panels (
+                        report_id, panel_id, panel_name_snapshot, price_snapshot, specimen, method,
+                        interpretation, comments, reported_at, page_group, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rep_id, matched_p["id"], rp.get("panel_name_snapshot", matched_p["name"]),
+                        float(rp.get("price_snapshot", matched_p["price"])), rp.get("specimen", ""),
+                        rp.get("method", ""), rp.get("interpretation", ""), rp.get("comments", ""),
+                        rp.get("reported_at", ""), int(rp.get("page_group", 1)), int(rp.get("sort_order", 100)),
+                    ),
+                )
+                local_params = {
+                    tp["code"]: tp["id"]
+                    for tp in conn.fetchall("SELECT id, code FROM test_parameters WHERE panel_id = ?", (matched_p["id"],))
+                }
+                for rr in rp.get("results", []):
+                    conn.execute(
+                        """
+                        INSERT INTO report_results (
+                            report_panel_id, parameter_id, parameter_code, parameter_name, group_header,
+                            result_value, unit, normal_range_text, is_abnormal, abnormal_flag,
+                            source, machine_name, sort_order
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_rp_id, local_params.get(rr.get("parameter_code")),
+                            rr.get("parameter_code", ""), rr.get("parameter_name", ""),
+                            rr.get("group_header", ""), rr.get("result_value", ""),
+                            rr.get("unit", ""), rr.get("normal_range_text", ""),
+                            int(rr.get("is_abnormal", 0)), rr.get("abnormal_flag", ""),
+                            rr.get("source", "MANUAL"), rr.get("machine_name", ""),
+                            int(rr.get("sort_order", 100)),
+                        ),
+                    )
+            restored_reports += 1
+
+    return {"ok": True, "restored_doctors": restored_doctors, "restored_reports": restored_reports}

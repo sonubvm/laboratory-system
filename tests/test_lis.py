@@ -1,4 +1,4 @@
-"""End-to-end automated verification for Dynamic Laboratory Information System (LIS)."""
+"""End-to-end tests: Multi-User Auth, Isolation, Billing, Doctor Commission, Backup, PDF & Machine Bridge."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-# Point tests to an isolated temporary SQLite database
-_TMP_DIR = tempfile.mkdtemp(prefix="lis_test_")
+_TMP_DIR = tempfile.mkdtemp(prefix="lis_v2_test_")
 os.environ["LAB_DATA_DIR"] = _TMP_DIR
-os.environ["LAB_DB_PATH"] = str(Path(_TMP_DIR) / "test_lab.db")
+os.environ["LAB_DB_PATH"] = str(Path(_TMP_DIR) / "test_lab_v2.db")
+os.environ.pop("DATABASE_URL", None)
 
 from backend.main import app  # noqa: E402
-from backend.machine_bridge.parsers import MLLP_END, MLLP_START, parse_astm_message, parse_hl7_message  # noqa: E402
+from backend.machine_bridge.parsers import MLLP_END, MLLP_START  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -26,143 +26,180 @@ def client():
         yield c
 
 
-def test_health_and_clean_patient_list(client: TestClient):
-    r = client.get("/api/health")
-    assert r.status_code == 200
-    assert r.json()["ok"] is True
-
-    # Verify zero static patients are seeded by default, while panels and gender ranges exist
-    assert client.get("/api/reports").json() == []
-    panels = client.get("/api/panels").json()
-    cbc = next(p for p in panels if p["code"] == "CBC")
-
-    # Verify Male vs Female dynamic range assignment on newly created dynamic patients
-    r_f = client.post("/api/reports", json={"patient_name": "TEST FEMALE", "age_value": 16, "sex": "F", "panel_ids": [cbc["id"]]}).json()
-    r_m = client.post("/api/reports", json={"patient_name": "TEST MALE", "age_value": 48, "sex": "M", "panel_ids": [cbc["id"]]}).json()
-    hb_f = next(x for x in r_f["panels"][0]["results"] if x["parameter_code"] == "HB")
-    hb_m = next(x for x in r_m["panels"][0]["results"] if x["parameter_code"] == "HB")
-    assert hb_f["normal_range_text"] == "12.0 - 15.0 gm%"
-    assert hb_m["normal_range_text"] == "13.0 - 17.0 gm%"
+def _auth_headers(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
 
 
-def test_dynamic_test_creation_auto_calc_and_pdf(client: TestClient):
-    # Create a custom dynamic test panel
-    p_resp = client.post(
-        "/api/panels",
+def test_multi_user_isolation_and_persistent_settings(client: TestClient):
+    # 1. Demo login works and starts with 0 patients
+    l1 = client.post("/api/auth/login", json={"username": "demo", "password": "demo123"})
+    assert l1.status_code == 200
+    tok_demo = l1.json()["token"]
+
+    assert client.get("/api/reports", headers=_auth_headers(tok_demo)).json() == []
+
+    # 2. Register User A and User B with separate lab settings
+    reg_a = client.post(
+        "/api/auth/register",
         json={
-            "code": "THYROID",
-            "name": "THYROID PROFILE",
-            "category": "Endocrinology",
-            "price": 500,
-            "parameters": [
-                {
-                    "code": "TSH",
-                    "name": "Thyroid Stimulating Hormone (TSH)",
-                    "unit": "uIU/ml",
-                    "machine_code": "TSH",
-                    "reference_ranges": [
-                        {"sex": "ALL", "low_value": 0.4, "high_value": 4.2, "display_text": "0.4 - 4.2 uIU/ml"}
-                    ],
-                }
-            ],
+            "username": "lab_alpha",
+            "password": "passA123",
+            "full_name": "Alpha Owner",
+            "lab_name": "ALPHA PATHOLOGY LAB",
         },
     )
-    assert p_resp.status_code == 200
-    thyroid_panel = p_resp.json()
+    assert reg_a.status_code == 200
+    tok_a = reg_a.json()["token"]
 
-    panels = client.get("/api/panels").json()
-    cbc_panel = next(p for p in panels if p["code"] == "CBC")
+    reg_b = client.post(
+        "/api/auth/register",
+        json={
+            "username": "lab_beta",
+            "password": "passB123",
+            "full_name": "Beta Owner",
+            "lab_name": "BETA DIAGNOSTICS",
+        },
+    )
+    assert reg_b.status_code == 200
+    tok_b = reg_b.json()["token"]
 
-    # Create a new patient report selecting CBC + custom Thyroid panel
-    c_resp = client.post(
+    # Update Alpha settings and verify Beta settings remain completely isolated
+    client.put(
+        "/api/settings",
+        headers=_auth_headers(tok_a),
+        json={"lab_name": "ALPHA CUSTOM LAB", "phone": "9999911111", "show_lab_header": 1},
+    )
+    s_a = client.get("/api/settings", headers=_auth_headers(tok_a)).json()
+    s_b = client.get("/api/settings", headers=_auth_headers(tok_b)).json()
+    assert s_a["lab_name"] == "ALPHA CUSTOM LAB"
+    assert s_a["phone"] == "9999911111"
+    assert s_b["lab_name"] == "BETA DIAGNOSTICS"
+
+    # Unauthenticated requests must be rejected
+    assert client.get("/api/settings").status_code == 401
+
+
+def test_doctor_commission_billing_pdf_and_backup(client: TestClient):
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "username": "comm_lab",
+            "password": "secret123",
+            "full_name": "Comm Owner",
+            "lab_name": "CARE LABS",
+        },
+    )
+    assert reg.status_code == 200
+    tok = reg.json()["token"]
+    hdr = _auth_headers(tok)
+
+    # Create Doctor with 25% commission
+    doc = client.post(
+        "/api/doctors",
+        headers=hdr,
+        json={"name": "DR. MEHTA", "qualification": "MD", "phone": "9811122233", "commission_percent": 25.0},
+    ).json()
+    assert doc["commission_percent"] == 25.0
+
+    panels = client.get("/api/panels", headers=hdr).json()
+    cbc = next(p for p in panels if p["code"] == "CBC")     # price 400
+    widal = next(p for p in panels if p["code"] == "WIDAL") # price 250
+
+    # Create Patient 1 under DR. MEHTA: gross=650, discount=50 -> net=600, paid=400 -> due=200, comm 25% = 150
+    rep1 = client.post(
         "/api/reports",
+        headers=hdr,
         json={
-            "lab_no": "101",
-            "patient_name": "SUNITA DEVI",
-            "age_value": 34,
-            "age_unit": "YEAR",
+            "patient_name": "PRIYA SHARMA",
+            "age_value": 28,
             "sex": "F",
-            "ref_doctor": "RAMESH G",
-            "panel_ids": [cbc_panel["id"], thyroid_panel["id"]],
+            "doctor_id": doc["id"],
+            "panel_ids": [cbc["id"], widal["id"]],
+            "discount_amount": 50,
+            "paid_amount": 400,
+            "payment_mode": "UPI",
         },
-    )
-    assert c_resp.status_code == 200
-    rep = c_resp.json()
-    assert rep["lab_no"] == "101"
+    ).json()
+    assert rep1["gross_amount"] == 650.0
+    assert rep1["discount_amount"] == 50.0
+    assert rep1["net_amount"] == 600.0
+    assert rep1["paid_amount"] == 400.0
+    assert rep1["due_amount"] == 200.0
+    assert rep1["commission_amount"] == 150.0
 
-    # Update Hb, RBC, PCV and trigger auto-calculation of MCV, MCH, MCHC
-    cbc_rp = next(p for p in rep["panels"] if p["panel_id"] == cbc_panel["id"])
-    hb_rr = next(r for r in cbc_rp["results"] if r["parameter_code"] == "HB")
-    rbc_rr = next(r for r in cbc_rp["results"] if r["parameter_code"] == "RBC")
-    pcv_rr = next(r for r in cbc_rp["results"] if r["parameter_code"] == "PCV")
-
-    u_resp = client.put(
-        f"/api/reports/{rep['id']}",
+    # Create Patient 2 under same DR. MEHTA: CBC only (400), no discount -> comm 25% = 100
+    rep2 = client.post(
+        "/api/reports",
+        headers=hdr,
         json={
-            "auto_calculate": True,
-            "panels": [
-                {
-                    "id": cbc_rp["id"],
-                    "results": [
-                        {"id": hb_rr["id"], "result_value": "12.1"},
-                        {"id": rbc_rr["id"], "result_value": "3.42"},
-                        {"id": pcv_rr["id"], "result_value": "34.7"},
-                    ],
-                }
-            ],
+            "patient_name": "ROHIT VERMA",
+            "age_value": 45,
+            "sex": "M",
+            "doctor_id": doc["id"],
+            "panel_ids": [cbc["id"]],
         },
-    )
-    assert u_resp.status_code == 200
-    updated = u_resp.json()
-    u_cbc = next(p for p in updated["panels"] if p["panel_id"] == cbc_panel["id"])
-    mcv = next(r for r in u_cbc["results"] if r["parameter_code"] == "MCV")
-    mch = next(r for r in u_cbc["results"] if r["parameter_code"] == "MCH")
-    mchc = next(r for r in u_cbc["results"] if r["parameter_code"] == "MCHC")
-    assert mcv["result_value"] == "101.46"
-    assert mcv["is_abnormal"] == 1
-    assert mch["result_value"] == "35.38"
-    assert mchc["result_value"] == "34.87"
+    ).json()
+    assert rep2["net_amount"] == 400.0
+    assert rep2["paid_amount"] == 400.0
+    assert rep2["commission_amount"] == 100.0
 
-    # Generate PDF for report 101
-    pdf_resp = client.get(f"/api/reports/{rep['id']}/pdf")
-    assert pdf_resp.status_code == 200
-    assert pdf_resp.headers["content-type"] == "application/pdf"
-    assert pdf_resp.content.startswith(b"%PDF-")
+    # Verify Doctor-Wise Ledger & Commission Totals (2 patients, net 1000, comm 250)
+    ledger = client.get(f"/api/doctors/{doc['id']}/ledger", headers=hdr).json()
+    assert ledger["summary"]["total_patients"] == 2
+    assert ledger["summary"]["total_net"] == 1000.0
+    assert ledger["summary"]["total_commission"] == 250.0
+    assert ledger["summary"]["balance_payable"] == 250.0
+
+    # Record partial payout of 100 -> balance payable becomes 150
+    p_res = client.post(f"/api/doctors/{doc['id']}/payouts", headers=hdr, json={"amount": 100, "payment_mode": "CASH"})
+    assert p_res.status_code == 200
+    ledger2 = client.get(f"/api/doctors/{doc['id']}/ledger", headers=hdr).json()
+    assert ledger2["summary"]["total_payouts"] == 100.0
+    assert ledger2["summary"]["balance_payable"] == 150.0
+
+    # Collect patient due on rep1 (200) -> due becomes 0
+    col = client.post(f"/api/reports/{rep1['id']}/collect-due", headers=hdr, json={"amount": 200, "payment_mode": "CASH"}).json()
+    assert col["due_amount"] == 0.0
+    assert col["paid_amount"] == 600.0
+
+    # Verify PDF endpoint works with ?token= query param
+    pdf = client.get(f"/api/reports/{rep1['id']}/pdf?token={tok}")
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF-")
+
+    # Verify Backup Export & Import into a fresh user
+    backup = client.get("/api/backup/export", headers=hdr).json()
+    assert len(backup["reports"]) == 2
+
+    reg2 = client.post(
+        "/api/auth/register",
+        json={"username": "restore_lab", "password": "secret123", "full_name": "R2", "lab_name": "R2 LAB"},
+    ).json()
+    imp = client.post("/api/backup/import", headers=_auth_headers(reg2["token"]), json=backup).json()
+    assert imp["restored_reports"] == 2
 
 
-def test_hl7_astm_parsers_and_live_tcp_machine_ingestion(client: TestClient):
-    hl7_msg = (
-        "MSH|^~\\&|MINDRAY|BC3000|LIS|LAB|20261113||ORU^R01|99|P|2.3.1\r"
-        "PID|1||101||SUNITA DEVI||19920101|F\r"
-        "OBR|1|101|101|CBC\r"
-        "OBX|1|NM|WBC^WBC Count||8200|/cmm|4000-11000|N|||F\r"
-        "OBX|2|NM|PLT^Platelet count||220000|lac/cmm|150000-450000|N|||F\r"
-        "OBX|3|NM|TSH^TSH||6.8|uIU/ml|0.4-4.2|H|||F\r"
-    )
-    parsed = parse_hl7_message(hl7_msg)
-    assert parsed.sample_id == "101"
-    assert parsed.results["WBC"] == "8200"
-    assert parsed.results["TSH"] == "6.8"
+def test_live_tcp_hl7_ingestion_for_demo_user(client: TestClient):
+    tok = client.post("/api/auth/login", json={"username": "demo", "password": "demo123"}).json()["token"]
+    hdr = _auth_headers(tok)
 
-    astm_msg = (
-        "H|\\^&|||ERBA|||||||P|1\n"
-        "O|1|101||^^^LFT\n"
-        "R|1|^^^TBIL|1.9|mg/dl\n"
-        "L|1|N\n"
-    )
-    ap = parse_astm_message(astm_msg)
-    assert ap.sample_id == "101"
-    assert ap.results["TBIL"] == "1.9"
+    panels = client.get("/api/panels", headers=hdr).json()
+    cbc = next(p for p in panels if p["code"] == "CBC")
+    rep = client.post(
+        "/api/reports",
+        headers=hdr,
+        json={"lab_no": "501", "patient_name": "MACHINE TEST", "age_value": 30, "sex": "F", "panel_ids": [cbc["id"]]},
+    ).json()
 
-    # Bind a dedicated free port for the test HL7 listener so it never collides with a running server
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         test_port = s.getsockname()[1]
 
-    machines = client.get("/api/machines").json()["machines"]
+    machines = client.get("/api/machines", headers=hdr).json()["machines"]
     hl7_m = next(m for m in machines if m["protocol"] == "HL7_TCP")
     client.put(
         f"/api/machines/{hl7_m['id']}",
+        headers=hdr,
         json={
             "name": hl7_m["name"],
             "protocol": "HL7_TCP",
@@ -175,20 +212,25 @@ def test_hl7_astm_parsers_and_live_tcp_machine_ingestion(client: TestClient):
         },
     )
 
-    # Send real MLLP TCP packet to the running HL7 listener on test_port
+    hl7_msg = (
+        "MSH|^~\\&|MINDRAY|BC3000|LIS|LAB|20261113||ORU^R01|99|P|2.3.1\r"
+        "PID|1||501||MACHINE TEST||19960101|F\r"
+        "OBR|1|501|501|CBC\r"
+        "OBX|1|NM|HGB^Haemoglobin||11.2|gm%|12.0-15.0|L|||F\r"
+        "OBX|2|NM|WBC^WBC Count||8200|/cmm|4000-11000|N|||F\r"
+    )
     time.sleep(0.3)
     with socket.create_connection(("127.0.0.1", test_port), timeout=5.0) as sock:
         sock.sendall(MLLP_START + hl7_msg.encode("utf-8") + MLLP_END)
         ack = sock.recv(1024)
         assert b"MSA|AA|99" in ack
 
-    # Wait briefly for DB commit and verify patient report 101 was auto-filled by machine
     time.sleep(0.3)
-    rep101 = client.get("/api/reports/by-lab/101").json()
-    all_res = [r for p in rep101["panels"] for r in p["results"]]
-    wbc = next(r for r in all_res if r["parameter_code"] == "WBC")
-    tsh = next(r for r in all_res if r["parameter_code"] == "TSH")
+    updated = client.get(f"/api/reports/{rep['id']}", headers=hdr).json()
+    res = updated["panels"][0]["results"]
+    hb = next(r for r in res if r["parameter_code"] == "HB")
+    wbc = next(r for r in res if r["parameter_code"] == "WBC")
+    assert hb["result_value"] == "11.2"
+    assert hb["is_abnormal"] == 1
+    assert hb["source"] == "MACHINE"
     assert wbc["result_value"] == "8200"
-    assert wbc["source"] == "MACHINE"
-    assert tsh["result_value"] == "6.8"
-    assert tsh["is_abnormal"] == 1

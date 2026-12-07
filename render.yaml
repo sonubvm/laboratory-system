@@ -7,3 +7,5 @@ services:
     envVars:
       - key: LAB_DATA_DIR
         value: /app/data
+      - key: DATABASE_URL
+        sync: false

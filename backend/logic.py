@@ -19,6 +19,24 @@ def today_display() -> str:
     return datetime.now().strftime("%d/%m/%Y")
 
 
+def today_iso() -> str:
+    """Return ISO date like 2026-12-08."""
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def display_to_iso_date(date_str: str) -> str:
+    """Convert DD/MM/YYYY or YYYY-MM-DD into YYYY-MM-DD for accurate filtering."""
+    s = (date_str or "").strip()
+    if not s:
+        return today_iso()
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s[:10], fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return today_iso()
+
+
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 

@@ -1,13 +1,34 @@
 const API_BASE = '/api';
+const TOKEN_KEY = 'lis_auth_token';
+
+export function getStoredToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setStoredToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+let onUnauthorized = null;
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn;
+}
 
 async function request(path, options = {}) {
+  const token = getStoredToken();
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
   });
+  if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/register')) {
+    setStoredToken('');
+    if (onUnauthorized) onUnauthorized();
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -21,13 +42,53 @@ async function request(path, options = {}) {
   return res.json();
 }
 
+export function getReportPdfUrl(reportId, download = true) {
+  const token = encodeURIComponent(getStoredToken());
+  return `${API_BASE}/reports/${reportId}/pdf?download=${download ? 1 : 0}&token=${token}`;
+}
+
 export const api = {
+  register: (data) => request('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
+  login: (data) => request('/auth/login', { method: 'POST', body: JSON.stringify(data) }),
+  logout: () => request('/auth/logout', { method: 'POST' }),
+  me: () => request('/auth/me'),
+
   getDashboard: () => request('/dashboard'),
   getSettings: () => request('/settings'),
   updateSettings: (data) => request('/settings', { method: 'PUT', body: JSON.stringify(data) }),
+  exportBackup: () => request('/backup/export'),
+  importBackup: (data) => request('/backup/import', { method: 'POST', body: JSON.stringify(data) }),
 
-  listDoctors: () => request('/doctors'),
+  listDoctors: (fromDate = '', toDate = '') => {
+    const p = new URLSearchParams();
+    if (fromDate) p.set('from_date', fromDate);
+    if (toDate) p.set('to_date', toDate);
+    return request(`/doctors?${p.toString()}`);
+  },
   createDoctor: (data) => request('/doctors', { method: 'POST', body: JSON.stringify(data) }),
+  updateDoctor: (id, data) => request(`/doctors/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteDoctor: (id) => request(`/doctors/${id}`, { method: 'DELETE' }),
+  getDoctorLedger: (id, fromDate = '', toDate = '') => {
+    const p = new URLSearchParams();
+    if (fromDate) p.set('from_date', fromDate);
+    if (toDate) p.set('to_date', toDate);
+    return request(`/doctors/${id}/ledger?${p.toString()}`);
+  },
+  recordDoctorPayout: (id, data) =>
+    request(`/doctors/${id}/payouts`, { method: 'POST', body: JSON.stringify(data) }),
+
+  getBillingLedger: (fromDate = '', toDate = '', paymentMode = '') => {
+    const p = new URLSearchParams();
+    if (fromDate) p.set('from_date', fromDate);
+    if (toDate) p.set('to_date', toDate);
+    if (paymentMode) p.set('payment_mode', paymentMode);
+    return request(`/billing?${p.toString()}`);
+  },
+  collectDue: (reportId, amount, paymentMode = 'CASH') =>
+    request(`/reports/${reportId}/collect-due`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, payment_mode: paymentMode }),
+    }),
 
   listPanels: () => request('/panels'),
   createPanel: (data) => request('/panels', { method: 'POST', body: JSON.stringify(data) }),

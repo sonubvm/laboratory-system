@@ -1,7 +1,8 @@
 import React from 'react';
+import { getReportPdfUrl } from '../api';
 import BarcodeSvg from './BarcodeSvg';
 
-export default function ReportPrintView({ report, settings, onBack }) {
+export default function ReportPrintView({ report, settings, onBack, onOpenReceipt }) {
   if (!report) return null;
 
   // Group panels by page_group so e.g. Page 1 = Widal + ESR, Page 2 = Haematology
@@ -37,15 +38,42 @@ export default function ReportPrintView({ report, settings, onBack }) {
           <button className="btn secondary" onClick={onBack}>
             Back to Reports
           </button>
+          {onOpenReceipt && (
+            <button className="btn secondary" onClick={() => onOpenReceipt(report)}>
+              Print Bill / Receipt
+            </button>
+          )}
           <a
             className="btn secondary"
-            href={`/api/reports/${report.id}/pdf?download=1`}
+            href={getReportPdfUrl(report.id, true)}
             target="_blank"
             rel="noreferrer"
             style={{ textDecoration: 'none' }}
           >
             Download PDF
           </a>
+          <button
+            className="btn secondary"
+            onClick={() => {
+              const abnormalList = (report.panels || [])
+                .flatMap((p) => p.results || [])
+                .filter((r) => r.is_abnormal && r.result_value)
+                .map((r) => `- ${r.parameter_name}: *${r.result_value}* ${r.unit || ''} (Ref: ${r.normal_range_text || '-'})`)
+                .slice(0, 8);
+              const lines = [
+                `*${settings?.lab_name || 'DIAGNOSTIC LABORATORY'}*`,
+                `Lab Report Ready — Lab No. *${report.lab_no}*`,
+                `Patient: *${report.patient_name}* (${report.age_value} ${report.age_unit}/${report.sex})`,
+                `Ref. by Dr.: ${report.ref_doctor}`,
+                ...(abnormalList.length ? ['', '*Key Findings:*', ...abnormalList] : ['', 'All tested parameters are within normal limits.']),
+              ];
+              const phone = (report.phone || '').replace(/\D/g, '');
+              const url = `https://wa.me/${phone.length === 10 ? `91${phone}` : phone}?text=${encodeURIComponent(lines.join('\n'))}`;
+              window.open(url, '_blank', 'noopener,noreferrer');
+            }}
+          >
+            WhatsApp Share
+          </button>
           <button className="btn success" onClick={() => window.print()}>
             Print Report (A4)
           </button>
