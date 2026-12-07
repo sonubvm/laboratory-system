@@ -354,6 +354,7 @@ def _sqlite_migrate_legacy(conn: DBWrapper) -> None:
         return
 
     conn._conn.execute("PRAGMA foreign_keys = OFF;")
+    conn._conn.execute("PRAGMA legacy_alter_table = ON;")
     try:
         conn.executescript(
             """
@@ -492,6 +493,45 @@ def _sqlite_migrate_legacy(conn: DBWrapper) -> None:
             """
         )
     finally:
+        conn._conn.execute("PRAGMA legacy_alter_table = OFF;")
+        conn._conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _sqlite_repair_old_fk_refs(conn: DBWrapper) -> None:
+    """Repair any foreign key references pointing to _old_* tables left by SQLite alter-table behavior."""
+    bad = conn.fetchall("SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%_old_%'")
+    if not bad:
+        return
+
+    conn._conn.execute("PRAGMA foreign_keys = OFF;")
+    conn._conn.execute("PRAGMA legacy_alter_table = ON;")
+    try:
+        bad_names = {r["name"] for r in bad}
+        # Include dependent child tables if parent is rebuilt
+        if "test_parameters" in bad_names:
+            bad_names.update({"reference_ranges", "report_results", "machine_param_mappings"})
+
+        # Rebuild in safe order: backup rows -> drop -> recreate from SCHEMA_SQL_SQLITE -> restore rows
+        backups = {}
+        for tname in list(bad_names):
+            backups[tname] = conn.fetchall(f"SELECT * FROM {tname}")
+            conn._conn.execute(f"DROP TABLE IF EXISTS {tname};")
+
+        conn.executescript(SCHEMA_SQL_SQLITE)
+
+        for tname, rows in backups.items():
+            if not rows:
+                continue
+            cols = list(rows[0].keys())
+            placeholders = ",".join("?" for _ in cols)
+            col_list = ",".join(cols)
+            for row in rows:
+                conn.execute(
+                    f"INSERT INTO {tname} ({col_list}) VALUES ({placeholders})",
+                    [row[c] for c in cols],
+                )
+    finally:
+        conn._conn.execute("PRAGMA legacy_alter_table = OFF;")
         conn._conn.execute("PRAGMA foreign_keys = ON;")
 
 
@@ -499,6 +539,7 @@ def init_db() -> None:
     with db_session() as conn:
         if not IS_POSTGRES:
             _sqlite_migrate_legacy(conn)
+            _sqlite_repair_old_fk_refs(conn)
             conn.executescript(SCHEMA_SQL_SQLITE)
         else:
             conn.executescript(_postgres_schema())
