@@ -52,7 +52,7 @@ def resolve_user_from_token(token: str) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
         row = conn.fetchone(
             """
-            SELECT u.id, u.username, u.email, u.full_name, u.lab_name, u.role, u.is_active, s.expires_at
+            SELECT u.id, u.username, u.email, u.full_name, u.lab_name, u.role, u.owner_user_id, u.is_active, s.expires_at
             FROM user_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token = ? AND u.is_active = 1
@@ -64,6 +64,7 @@ def resolve_user_from_token(token: str) -> Optional[Dict[str, Any]]:
         if row["expires_at"] < now_iso():
             conn.execute("DELETE FROM user_sessions WHERE token = ?", (token,))
             return None
+        row["workspace_id"] = int(row["owner_user_id"]) if row.get("owner_user_id") else int(row["id"])
         return row
 
 

@@ -6,7 +6,12 @@ import json
 from typing import Any, Dict, List, Optional
 
 from backend.auth import hash_password
-from backend.database import DBWrapper, db_session
+from backend.catalog_data import (
+    DEFAULT_COMPANIES,
+    DEFAULT_MICROBIOLOGY_ITEMS,
+    get_full_catalog_panels,
+)
+from backend.database import IS_POSTGRES, DBWrapper, db_session
 from backend.logic import now_iso
 
 
@@ -25,6 +30,9 @@ def _insert_panel(
     code: str,
     name: str,
     category: str,
+    short_name: str = "",
+    panel_type: str = "STANDARD",
+    narrative_template: Optional[Dict[str, Any]] = None,
     price: float = 0.0,
     has_specimen_line: int = 0,
     default_specimen: str = "",
@@ -40,22 +48,26 @@ def _insert_panel(
     return conn.insert(
         """
         INSERT INTO test_panels (
-            user_id, code, name, category, price, has_specimen_line, default_specimen, default_method,
-            has_interpretation, interpretation_template, comments_text, end_of_report_text,
+            user_id, code, short_name, name, category, panel_type, price, has_specimen_line,
+            default_specimen, default_method, has_interpretation, interpretation_template,
+            narrative_template_json, comments_text, end_of_report_text,
             show_unit_column, page_break_before, sort_order, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         """,
         (
             user_id,
             code,
+            short_name or code,
             name,
             category,
+            panel_type,
             price,
             has_specimen_line,
             default_specimen,
             default_method,
             has_interpretation,
             interpretation_template,
+            json.dumps(narrative_template or {}),
             comments_text,
             end_of_report_text,
             show_unit_column,
@@ -131,6 +143,211 @@ def _insert_param(
     return param_id
 
 
+def ensure_microbiology_and_companies_for_user(conn: DBWrapper, user_id: int) -> None:
+    """Safely seed default Company Rate Cards and Microbiology items if missing for this user."""
+    existing_comp = {
+        r["code"] for r in conn.fetchall("SELECT code FROM company_rate_cards WHERE user_id = ?", (user_id,))
+    }
+    for code, name, disc, is_def in DEFAULT_COMPANIES:
+        if code not in existing_comp:
+            conn.execute(
+                """
+                INSERT INTO company_rate_cards (user_id, code, name, discount_percent, is_default, is_active)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (user_id, code, name, disc, is_def),
+            )
+
+    existing_mb = {
+        (r["item_type"], r["name"])
+        for r in conn.fetchall("SELECT item_type, name FROM microbiology_items WHERE user_id = ?", (user_id,))
+    }
+    missing_mb = [it for it in DEFAULT_MICROBIOLOGY_ITEMS if (it[0], it[1]) not in existing_mb]
+    if not missing_mb:
+        return
+    if IS_POSTGRES:
+        ph = ",".join(["(%s, %s, %s, %s, %s, 1)"] * len(missing_mb))
+        flat: List[Any] = []
+        for itype, name, code, sorto in missing_mb:
+            flat.extend([user_id, itype, name, code, sorto])
+        conn._conn.execute(
+            f"INSERT INTO microbiology_items (user_id, item_type, name, code, sort_order, is_active) VALUES {ph}",
+            tuple(flat),
+        )
+    else:
+        for itype, name, code, sorto in missing_mb:
+            conn.execute(
+                """
+                INSERT INTO microbiology_items (user_id, item_type, name, code, sort_order, is_active)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (user_id, itype, name, code, sorto),
+            )
+
+
+def sync_standard_test_catalog(conn: DBWrapper, user_id: int) -> int:
+    """Insert any missing tests from the complete 130+ pathology catalog without altering existing user tests."""
+    ensure_microbiology_and_companies_for_user(conn, user_id)
+    existing_codes = {
+        r["code"] for r in conn.fetchall("SELECT code FROM test_panels WHERE user_id = ?", (user_id,))
+    }
+    catalog = [p for p in get_full_catalog_panels() if p["code"] not in existing_codes]
+    if not catalog:
+        return 0
+
+    if not IS_POSTGRES:
+        for pdef in catalog:
+            pid = _insert_panel(
+                conn,
+                user_id,
+                code=pdef["code"],
+                short_name=pdef.get("short_name", pdef["code"]),
+                name=pdef["name"],
+                category=pdef.get("category", "General"),
+                panel_type=pdef.get("panel_type", "STANDARD"),
+                narrative_template=pdef.get("narrative_template"),
+                price=float(pdef.get("price", 0.0)),
+                has_specimen_line=int(pdef.get("has_specimen_line", 0)),
+                default_specimen=pdef.get("default_specimen", ""),
+                default_method=pdef.get("default_method", ""),
+                has_interpretation=int(pdef.get("has_interpretation", 0)),
+                interpretation_template=pdef.get("interpretation_template", ""),
+                comments_text=pdef.get("comments_text", ""),
+                end_of_report_text=pdef.get("end_of_report_text", ""),
+                show_unit_column=int(pdef.get("show_unit_column", 1)),
+                page_break_before=int(pdef.get("page_break_before", 0)),
+                sort_order=int(pdef.get("sort_order", 100)),
+            )
+            for idx, pm in enumerate(pdef.get("parameters", []), start=1):
+                _insert_param(
+                    conn,
+                    panel_id=pid,
+                    code=pm["code"],
+                    name=pm["name"],
+                    group_header=pm.get("group_header", ""),
+                    unit=pm.get("unit", ""),
+                    input_type=pm.get("input_type", "numeric"),
+                    options=pm.get("options"),
+                    default_value=pm.get("default_value", ""),
+                    formula=pm.get("formula", ""),
+                    decimal_places=int(pm.get("decimal_places", 2)),
+                    pad_zero=int(pm.get("pad_zero", 0)),
+                    machine_code=pm.get("machine_code", ""),
+                    show_normal_range=int(pm.get("show_normal_range", 1)),
+                    sort_order=idx * 10,
+                    ranges=pm.get("reference_ranges"),
+                )
+        return len(catalog)
+
+    # PostgreSQL fast batch insert (~3 network roundtrips total for 100+ panels)
+    panel_ph = ",".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"] * len(catalog))
+    panel_flat: List[Any] = []
+    for pdef in catalog:
+        panel_flat.extend([
+            user_id,
+            pdef["code"],
+            pdef.get("short_name", pdef["code"]),
+            pdef["name"],
+            pdef.get("category", "General"),
+            pdef.get("panel_type", "STANDARD"),
+            float(pdef.get("price", 0.0)),
+            int(pdef.get("has_specimen_line", 0)),
+            pdef.get("default_specimen", ""),
+            pdef.get("default_method", ""),
+            int(pdef.get("has_interpretation", 0)),
+            pdef.get("interpretation_template", ""),
+            json.dumps(pdef.get("narrative_template") or {}),
+            pdef.get("comments_text", ""),
+            pdef.get("end_of_report_text", ""),
+            int(pdef.get("show_unit_column", 1)),
+            int(pdef.get("page_break_before", 0)),
+            int(pdef.get("sort_order", 100)),
+        ])
+    cur = conn._conn.execute(
+        f"""
+        INSERT INTO test_panels (
+            user_id, code, short_name, name, category, panel_type, price, has_specimen_line,
+            default_specimen, default_method, has_interpretation, interpretation_template,
+            narrative_template_json, comments_text, end_of_report_text,
+            show_unit_column, page_break_before, sort_order, is_active
+        ) VALUES {panel_ph} RETURNING id, code
+        """,
+        tuple(panel_flat),
+    )
+    panel_id_map = {row["code"]: int(row["id"]) for row in cur.fetchall()}
+
+    param_rows: List[tuple[Dict[str, Any], int, int]] = []
+    for pdef in catalog:
+        pid = panel_id_map.get(pdef["code"])
+        if not pid:
+            continue
+        for idx, pm in enumerate(pdef.get("parameters", []), start=1):
+            param_rows.append((pm, pid, idx * 10))
+
+    if param_rows:
+        param_ph = ",".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)"] * len(param_rows))
+        param_flat: List[Any] = []
+        for pm, pid, sorto in param_rows:
+            param_flat.extend([
+                pid,
+                pm["code"],
+                pm["name"],
+                pm.get("group_header", ""),
+                pm.get("unit", ""),
+                pm.get("input_type", "numeric"),
+                json.dumps(pm.get("options") or []),
+                pm.get("default_value", ""),
+                pm.get("formula", ""),
+                int(pm.get("decimal_places", 2)),
+                int(pm.get("pad_zero", 0)),
+                pm.get("machine_code", ""),
+                int(pm.get("show_normal_range", 1)),
+                sorto,
+            ])
+        pcur = conn._conn.execute(
+            f"""
+            INSERT INTO test_parameters (
+                panel_id, code, name, group_header, unit, input_type, options_json,
+                default_value, formula, decimal_places, pad_zero, machine_code,
+                show_normal_range, sort_order, is_active
+            ) VALUES {param_ph} RETURNING id, panel_id, code
+            """,
+            tuple(param_flat),
+        )
+        param_id_map = {(int(r["panel_id"]), r["code"]): int(r["id"]) for r in pcur.fetchall()}
+
+        range_flat: List[Any] = []
+        range_count = 0
+        for pm, pid, _ in param_rows:
+            pr_id = param_id_map.get((pid, pm["code"]))
+            if not pr_id:
+                continue
+            for rr in pm.get("reference_ranges") or []:
+                range_flat.extend([
+                    pr_id,
+                    rr.get("sex", "ALL"),
+                    rr.get("age_min_years", 0.0),
+                    rr.get("age_max_years", 150.0),
+                    rr.get("low_value"),
+                    rr.get("high_value"),
+                    rr.get("display_text", ""),
+                    rr.get("abnormal_when_not_equal", ""),
+                ])
+                range_count += 1
+        if range_count:
+            rph = ",".join(["(%s, %s, %s, %s, %s, %s, %s, %s)"] * range_count)
+            conn._conn.execute(
+                f"""
+                INSERT INTO reference_ranges (
+                    parameter_id, sex, age_min_years, age_max_years,
+                    low_value, high_value, display_text, abnormal_when_not_equal
+                ) VALUES {rph}
+                """,
+                tuple(range_flat),
+            )
+    return len(catalog)
+
+
 def seed_starter_workspace_for_user(
     conn: DBWrapper,
     user_id: int,
@@ -149,6 +366,7 @@ def seed_starter_workspace_for_user(
 
     existing_panels = conn.fetchscalar("SELECT COUNT(*) FROM test_panels WHERE user_id = ?", (user_id,), 0)
     if existing_panels > 0:
+        sync_standard_test_catalog(conn, user_id)
         return
 
     # Starter doctors with default commission %
@@ -462,6 +680,8 @@ def seed_starter_workspace_for_user(
                 (user_id, mcode, pid),
             )
 
+    sync_standard_test_catalog(conn, user_id)
+
 
 def seed_all_if_empty() -> None:
     with db_session() as conn:
@@ -482,8 +702,8 @@ def seed_all_if_empty() -> None:
                 seed_tcp_machines=True,
             )
         else:
-            # Ensure every existing user has settings & panels provisioned
-            users = conn.fetchall("SELECT id, lab_name, email FROM users")
+            # Ensure every owner workspace has settings, company cards, microbiology, and catalog provisioned
+            users = conn.fetchall("SELECT id, lab_name, email, owner_user_id FROM users WHERE owner_user_id IS NULL")
             for idx, u in enumerate(users):
                 seed_starter_workspace_for_user(
                     conn,

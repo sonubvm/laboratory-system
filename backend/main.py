@@ -24,33 +24,44 @@ from backend.logic import code128_svg, now_iso, today_iso
 from backend.machine_bridge.manager import bridge_manager, list_serial_ports
 from backend.machine_bridge.parsers import parse_astm_message, parse_hl7_message, parse_kv_message
 from backend.pdf_generator import generate_report_pdf
-from backend.seed import seed_all_if_empty, seed_starter_workspace_for_user
+from backend.seed import seed_all_if_empty, seed_starter_workspace_for_user, sync_standard_test_catalog
 from backend.services import (
     add_or_update_parameter,
     attach_machine_log_to_report,
+    batch_update_panels_order_short,
     collect_report_due,
     create_panel,
     create_report,
+    delete_company,
     delete_doctor,
+    delete_microbiology_item,
     delete_panel,
     delete_parameter,
     delete_report,
+    delete_reports_by_date_range,
     export_user_backup,
     get_billing_ledger,
     get_doctor_ledger,
+    get_mis_report_data,
     get_report,
     get_report_by_lab_no,
     get_settings,
     import_user_backup,
     ingest_machine_payload,
+    list_companies_with_prices,
     list_doctors_with_summary,
+    list_microbiology_items,
     list_panels,
     list_reports,
     record_doctor_payout,
+    set_company_panel_prices,
     update_panel,
     update_report,
     update_settings,
+    upsert_company,
     upsert_doctor,
+    upsert_microbiology_item,
+    year_end_rollover,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -141,6 +152,28 @@ class AttachLogIn(BaseModel):
     lab_no: str
 
 
+class StaffUserIn(BaseModel):
+    username: str
+    password: str
+    full_name: str
+    role: str = "STAFF"
+
+
+class DeleteByDateIn(BaseModel):
+    from_date: str
+    to_date: str
+
+
+class YearEndIn(BaseModel):
+    financial_year: str
+    lab_no_prefix: str = ""
+    reset_lab_no: bool = True
+
+
+def _wid(user: Dict[str, Any]) -> int:
+    return int(user.get("workspace_id") or user["id"])
+
+
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     return {
@@ -198,7 +231,8 @@ def api_login(payload: LoginIn) -> Dict[str, Any]:
     if not row or not verify_password(payload.password, row["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     token = create_session_token(int(row["id"]))
-    user = {k: row[k] for k in ("id", "username", "email", "full_name", "lab_name", "role")}
+    user = {k: row[k] for k in ("id", "username", "email", "full_name", "lab_name", "role", "owner_user_id")}
+    user["workspace_id"] = int(row["owner_user_id"]) if row.get("owner_user_id") else int(row["id"])
     return {"token": token, "user": user}
 
 
@@ -214,11 +248,73 @@ def api_me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     return {"user": user, "db_mode": "PostgreSQL" if IS_POSTGRES else "SQLite"}
 
 
+@app.get("/api/users/staff")
+def api_list_staff(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    wid = _wid(user)
+    with db_session() as conn:
+        return conn.fetchall(
+            """
+            SELECT id, username, full_name, role, owner_user_id, is_active, created_at
+            FROM users
+            WHERE id = ? OR owner_user_id = ?
+            ORDER BY id
+            """,
+            (wid, wid),
+        )
+
+
+@app.post("/api/users/staff")
+def api_create_staff(payload: StaffUserIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("owner_user_id"):
+        raise HTTPException(status_code=403, detail="Only lab owner can create new operator users")
+    uname = payload.username.strip().lower()
+    if len(uname) < 3:
+        raise HTTPException(status_code=400, detail="Username must be at least 3 characters")
+    if len(payload.password) < 4:
+        raise HTTPException(status_code=400, detail="Password must be at least 4 characters")
+    wid = _wid(user)
+    with db_session() as conn:
+        if conn.fetchone("SELECT id FROM users WHERE username = ?", (uname,)):
+            raise HTTPException(status_code=400, detail="Username already exists")
+        sid = conn.insert(
+            """
+            INSERT INTO users (username, email, full_name, lab_name, password_hash, role, owner_user_id, is_active, created_at)
+            VALUES (?, '', ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                uname,
+                payload.full_name.strip(),
+                user.get("lab_name", "MY LABORATORY"),
+                hash_password(payload.password),
+                (payload.role or "STAFF").strip().upper(),
+                wid,
+                now_iso(),
+            ),
+        )
+        return conn.fetchone(
+            "SELECT id, username, full_name, role, owner_user_id, is_active, created_at FROM users WHERE id = ?",
+            (sid,),
+        ) or {}
+
+
+@app.delete("/api/users/staff/{staff_id}")
+def api_delete_staff(staff_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("owner_user_id"):
+        raise HTTPException(status_code=403, detail="Only lab owner can remove operator users")
+    wid = _wid(user)
+    if staff_id == wid:
+        raise HTTPException(status_code=400, detail="Cannot delete main lab owner account")
+    with db_session() as conn:
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = ? AND owner_user_id = ?", (staff_id, wid))
+        conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (staff_id,))
+    return {"ok": True}
+
+
 # ==================== DASHBOARD ====================
 
 @app.get("/api/dashboard")
 def dashboard_stats(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    uid = int(user["id"])
+    uid = _wid(user)
     today = today_iso()
     with db_session() as conn:
         total_reports = int(conn.fetchscalar("SELECT COUNT(*) FROM patients_reports WHERE user_id = ?", (uid,), 0) or 0)
@@ -290,23 +386,23 @@ def dashboard_stats(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[st
 
 @app.get("/api/settings")
 def api_get_settings(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return get_settings(int(user["id"]))
+    return get_settings(_wid(user))
 
 
 @app.put("/api/settings")
 def api_update_settings(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return update_settings(int(user["id"]), payload)
+    return update_settings(_wid(user), payload)
 
 
 @app.get("/api/backup/export")
 def api_export_backup(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return export_user_backup(int(user["id"]))
+    return export_user_backup(_wid(user))
 
 
 @app.post("/api/backup/import")
 def api_import_backup(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return import_user_backup(int(user["id"]), payload)
+        return import_user_backup(_wid(user), payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -319,13 +415,13 @@ def api_list_doctors(
     to_date: str = "",
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    return list_doctors_with_summary(int(user["id"]), from_date=from_date, to_date=to_date)
+    return list_doctors_with_summary(_wid(user), from_date=from_date, to_date=to_date)
 
 
 @app.post("/api/doctors")
 def api_create_doctor(payload: DoctorIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return upsert_doctor(int(user["id"]), payload.model_dump())
+        return upsert_doctor(_wid(user), payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -334,12 +430,12 @@ def api_create_doctor(payload: DoctorIn, user: Dict[str, Any] = Depends(get_curr
 def api_update_doctor(doctor_id: int, payload: DoctorIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     data = payload.model_dump()
     data["id"] = doctor_id
-    return upsert_doctor(int(user["id"]), data)
+    return upsert_doctor(_wid(user), data)
 
 
 @app.delete("/api/doctors/{doctor_id}")
 def api_delete_doctor(doctor_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    delete_doctor(int(user["id"]), doctor_id)
+    delete_doctor(_wid(user), doctor_id)
     return {"ok": True}
 
 
@@ -351,7 +447,7 @@ def api_doctor_ledger(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     try:
-        return get_doctor_ledger(int(user["id"]), doctor_id, from_date=from_date, to_date=to_date)
+        return get_doctor_ledger(_wid(user), doctor_id, from_date=from_date, to_date=to_date)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -359,12 +455,12 @@ def api_doctor_ledger(
 @app.post("/api/doctors/{doctor_id}/payouts")
 def api_record_payout(doctor_id: int, payload: PayoutIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return record_doctor_payout(int(user["id"]), doctor_id, payload.model_dump())
+        return record_doctor_payout(_wid(user), doctor_id, payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-# ==================== BILLING LEDGER ====================
+# ==================== BILLING, MIS REPORTS & UTILITIES ====================
 
 @app.get("/api/billing")
 def api_billing_ledger(
@@ -373,49 +469,165 @@ def api_billing_ledger(
     payment_mode: str = "",
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    return get_billing_ledger(int(user["id"]), from_date=from_date, to_date=to_date, payment_mode=payment_mode)
+    return get_billing_ledger(_wid(user), from_date=from_date, to_date=to_date, payment_mode=payment_mode)
+
+
+@app.get("/api/mis/{report_type}")
+def api_mis_reports(
+    report_type: str,
+    from_date: str = "",
+    to_date: str = "",
+    doctor_id: Optional[int] = None,
+    company_id: Optional[int] = None,
+    username: str = "",
+    search: str = "",
+    status: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return get_mis_report_data(
+        _wid(user),
+        report_type,
+        from_date=from_date,
+        to_date=to_date,
+        doctor_id=doctor_id,
+        company_id=company_id,
+        username=username,
+        search=search,
+        status=status,
+    )
+
+
+@app.post("/api/utilities/delete-by-date")
+def api_delete_by_date(payload: DeleteByDateIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("owner_user_id"):
+        raise HTTPException(status_code=403, detail="Only lab owner can delete records by date range")
+    try:
+        return delete_reports_by_date_range(_wid(user), payload.from_date, payload.to_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/utilities/year-end")
+def api_year_end(payload: YearEndIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("owner_user_id"):
+        raise HTTPException(status_code=403, detail="Only lab owner can perform Year End rollover")
+    return year_end_rollover(
+        _wid(user),
+        financial_year=payload.financial_year,
+        lab_no_prefix=payload.lab_no_prefix,
+        reset_lab_no=payload.reset_lab_no,
+    )
+
+
+# ==================== COMPANY RATE CARDS & MICROBIOLOGY MASTER ====================
+
+@app.get("/api/companies")
+def api_list_companies(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return list_companies_with_prices(_wid(user))
+
+
+@app.post("/api/companies")
+def api_create_company(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return upsert_company(_wid(user), payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/companies/{company_id}")
+def api_update_company(company_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    payload["id"] = company_id
+    try:
+        return upsert_company(_wid(user), payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/companies/{company_id}/prices")
+def api_set_company_prices(company_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return set_company_panel_prices(_wid(user), company_id, payload.get("panel_prices") or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/companies/{company_id}")
+def api_delete_company(company_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_company(_wid(user), company_id)
+    return {"ok": True}
+
+
+@app.get("/api/microbiology")
+def api_list_microbiology(item_type: str = "", user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return list_microbiology_items(_wid(user), item_type=item_type)
+
+
+@app.post("/api/microbiology")
+def api_upsert_microbiology(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    try:
+        return upsert_microbiology_item(_wid(user), payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/microbiology/{item_id}")
+def api_delete_microbiology(item_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    delete_microbiology_item(_wid(user), item_id)
+    return {"ok": True}
 
 
 # ==================== TEST MASTER ====================
 
 @app.get("/api/panels")
 def api_list_panels(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
-    return list_panels(int(user["id"]))
+    return list_panels(_wid(user))
 
 
 @app.post("/api/panels")
 def api_create_panel(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return create_panel(int(user["id"]), payload)
+        return create_panel(_wid(user), payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/panels/batch-order")
+def api_batch_order_panels(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return batch_update_panels_order_short(_wid(user), payload.get("items") or [])
+
+
+@app.post("/api/panels/sync-catalog")
+def api_sync_catalog(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    with db_session() as conn:
+        added = sync_standard_test_catalog(conn, _wid(user))
+    return {"ok": True, "added_count": added}
 
 
 @app.put("/api/panels/{panel_id}")
 def api_update_panel(panel_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return update_panel(int(user["id"]), panel_id, payload)
+        return update_panel(_wid(user), panel_id, payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/panels/{panel_id}")
 def api_delete_panel(panel_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    delete_panel(int(user["id"]), panel_id)
+    delete_panel(_wid(user), panel_id)
     return {"ok": True}
 
 
 @app.post("/api/panels/{panel_id}/parameters")
 def api_upsert_parameter(panel_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return add_or_update_parameter(int(user["id"]), panel_id, payload)
+        return add_or_update_parameter(_wid(user), panel_id, payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/parameters/{param_id}")
 def api_delete_parameter(param_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    delete_parameter(int(user["id"]), param_id)
+    delete_parameter(_wid(user), param_id)
     return {"ok": True}
 
 
@@ -427,22 +639,28 @@ def api_list_reports(
     status: str = "",
     from_date: str = "",
     to_date: str = "",
+    panel_type: str = "",
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    return list_reports(int(user["id"]), search=search, status=status, from_date=from_date, to_date=to_date)
+    return list_reports(_wid(user), search=search, status=status, from_date=from_date, to_date=to_date, panel_type=panel_type)
 
 
 @app.post("/api/reports")
 def api_create_report(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return create_report(int(user["id"]), payload)
+        return create_report(
+            _wid(user),
+            payload,
+            actor_user_id=int(user["id"]),
+            actor_username=user.get("username", ""),
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/reports/by-lab/{lab_no}")
 def api_get_report_by_lab(lab_no: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    rep = get_report_by_lab_no(int(user["id"]), lab_no)
+    rep = get_report_by_lab_no(_wid(user), lab_no)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
     return rep
@@ -450,7 +668,7 @@ def api_get_report_by_lab(lab_no: str, user: Dict[str, Any] = Depends(get_curren
 
 @app.get("/api/reports/{report_id}")
 def api_get_report(report_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    rep = get_report(int(user["id"]), report_id)
+    rep = get_report(_wid(user), report_id)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
     return rep
@@ -459,7 +677,7 @@ def api_get_report(report_id: int, user: Dict[str, Any] = Depends(get_current_us
 @app.put("/api/reports/{report_id}")
 def api_update_report(report_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return update_report(int(user["id"]), report_id, payload)
+        return update_report(_wid(user), report_id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
@@ -469,14 +687,14 @@ def api_update_report(report_id: int, payload: Dict[str, Any], user: Dict[str, A
 @app.post("/api/reports/{report_id}/collect-due")
 def api_collect_due(report_id: int, payload: CollectDueIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return collect_report_due(int(user["id"]), report_id, payload.amount, payload.payment_mode)
+        return collect_report_due(_wid(user), report_id, payload.amount, payload.payment_mode)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.delete("/api/reports/{report_id}")
 def api_delete_report(report_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    delete_report(int(user["id"]), report_id)
+    delete_report(_wid(user), report_id)
     return {"ok": True}
 
 
@@ -486,7 +704,7 @@ def api_report_pdf(
     download: int = Query(0),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Response:
-    uid = int(user["id"])
+    uid = _wid(user)
     rep = get_report(uid, report_id)
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found")
@@ -511,14 +729,14 @@ def api_barcode_svg(text: str) -> Response:
 @app.get("/api/machines")
 def api_list_machines(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     return {
-        "machines": bridge_manager.get_statuses(user_id=int(user["id"])),
+        "machines": bridge_manager.get_statuses(user_id=_wid(user)),
         "serial_ports": list_serial_ports(),
     }
 
 
 @app.post("/api/machines")
 def api_create_machine(payload: MachineIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    uid = int(user["id"])
+    uid = _wid(user)
     with db_session() as conn:
         mid = conn.insert(
             """
@@ -544,7 +762,7 @@ def api_create_machine(payload: MachineIn, user: Dict[str, Any] = Depends(get_cu
 
 @app.put("/api/machines/{machine_id}")
 def api_update_machine(machine_id: int, payload: MachineIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    uid = int(user["id"])
+    uid = _wid(user)
     with db_session() as conn:
         conn.execute(
             """
@@ -573,7 +791,7 @@ def api_update_machine(machine_id: int, payload: MachineIn, user: Dict[str, Any]
 @app.delete("/api/machines/{machine_id}")
 def api_delete_machine(machine_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     with db_session() as conn:
-        conn.execute("DELETE FROM machines WHERE id = ? AND user_id = ?", (machine_id, int(user["id"])))
+        conn.execute("DELETE FROM machines WHERE id = ? AND user_id = ?", (machine_id, _wid(user)))
     bridge_manager.reload()
     return {"ok": True}
 
@@ -591,13 +809,13 @@ def api_list_mappings(user: Dict[str, Any] = Depends(get_current_user)) -> List[
             WHERE mpm.user_id = ?
             ORDER BY mpm.machine_code
             """,
-            (int(user["id"]),),
+            (_wid(user),),
         )
 
 
 @app.post("/api/machine-mappings")
 def api_create_mapping(payload: MappingIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    uid = int(user["id"])
+    uid = _wid(user)
     mcode = payload.machine_code.strip().upper()
     with db_session() as conn:
         if payload.machine_id is None:
@@ -620,7 +838,7 @@ def api_create_mapping(payload: MappingIn, user: Dict[str, Any] = Depends(get_cu
 @app.delete("/api/machine-mappings/{mapping_id}")
 def api_delete_mapping(mapping_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     with db_session() as conn:
-        conn.execute("DELETE FROM machine_param_mappings WHERE id = ? AND user_id = ?", (mapping_id, int(user["id"])))
+        conn.execute("DELETE FROM machine_param_mappings WHERE id = ? AND user_id = ?", (mapping_id, _wid(user)))
     return {"ok": True}
 
 
@@ -629,14 +847,14 @@ def api_list_machine_logs(limit: int = 50, user: Dict[str, Any] = Depends(get_cu
     with db_session() as conn:
         return conn.fetchall(
             "SELECT * FROM machine_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (int(user["id"]), limit),
+            (_wid(user), limit),
         )
 
 
 @app.post("/api/machine-logs/{log_id}/attach")
 def api_attach_log(log_id: int, payload: AttachLogIn, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     try:
-        return attach_machine_log_to_report(int(user["id"]), log_id, payload.lab_no)
+        return attach_machine_log_to_report(_wid(user), log_id, payload.lab_no)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -651,7 +869,7 @@ def api_simulate_machine(payload: MachineSimulateIn, user: Dict[str, Any] = Depe
     else:
         parsed = parse_kv_message(payload.raw_payload)
     return ingest_machine_payload(
-        user_id=int(user["id"]),
+        user_id=_wid(user),
         machine_id=None,
         machine_name=payload.machine_name,
         protocol=f"{proto}_SIM",

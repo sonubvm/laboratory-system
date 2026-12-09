@@ -40,8 +40,11 @@ def update_settings(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     allowed = {
         "lab_name", "tagline", "address", "phone", "email",
         "pathologist_name", "pathologist_qual", "technician_name",
+        "second_doctor_name", "second_doctor_qual",
         "use_letterhead_gap", "letterhead_top_mm", "show_lab_header",
-        "show_barcode", "show_signatures", "next_lab_no", "receipt_footer",
+        "show_barcode", "show_signatures", "print_font_size", "auto_print_receipt",
+        "next_lab_no", "lab_no_prefix", "financial_year",
+        "enable_sms_whatsapp", "sms_template", "receipt_footer",
     }
     updates = {k: v for k, v in data.items() if k in allowed}
     if not updates:
@@ -51,7 +54,7 @@ def update_settings(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
         conn.execute(f"UPDATE lab_settings SET {cols} WHERE user_id = ?", vals)
         if "lab_name" in updates and str(updates["lab_name"]).strip():
-            conn.execute("UPDATE users SET lab_name = ? WHERE id = ?", (str(updates["lab_name"]).strip(), user_id))
+            conn.execute("UPDATE users SET lab_name = ? WHERE id = ? OR owner_user_id = ?", (str(updates["lab_name"]).strip(), user_id, user_id))
     return get_settings(user_id)
 
 
@@ -268,45 +271,79 @@ def list_panels(user_id: int, include_inactive: bool = False) -> List[Dict[str, 
     with db_session() as conn:
         where = "WHERE user_id = ?" if include_inactive else "WHERE user_id = ? AND is_active = 1"
         panels = conn.fetchall(f"SELECT * FROM test_panels {where} ORDER BY sort_order, id", (user_id,))
+        if not panels:
+            return []
+
+        all_params = conn.fetchall(
+            """
+            SELECT tp.*
+            FROM test_parameters tp
+            JOIN test_panels pl ON pl.id = tp.panel_id
+            WHERE pl.user_id = ? AND tp.is_active = 1
+            ORDER BY tp.sort_order, tp.id
+            """,
+            (user_id,),
+        )
+        all_ranges = conn.fetchall(
+            """
+            SELECT rr.*
+            FROM reference_ranges rr
+            JOIN test_parameters tp ON tp.id = rr.parameter_id
+            JOIN test_panels pl ON pl.id = tp.panel_id
+            WHERE pl.user_id = ? AND tp.is_active = 1
+            ORDER BY rr.id
+            """,
+            (user_id,),
+        )
+
+        ranges_by_param: Dict[int, List[Dict[str, Any]]] = {}
+        for rr in all_ranges:
+            ranges_by_param.setdefault(int(rr["parameter_id"]), []).append(rr)
+
+        params_by_panel: Dict[int, List[Dict[str, Any]]] = {}
+        for param in all_params:
+            try:
+                param["options"] = json.loads(param.get("options_json") or "[]")
+            except Exception:
+                param["options"] = []
+            param["reference_ranges"] = ranges_by_param.get(int(param["id"]), [])
+            params_by_panel.setdefault(int(param["panel_id"]), []).append(param)
+
         for panel in panels:
-            params = conn.fetchall(
-                "SELECT * FROM test_parameters WHERE panel_id = ? AND is_active = 1 ORDER BY sort_order, id",
-                (panel["id"],),
-            )
-            for param in params:
-                try:
-                    param["options"] = json.loads(param.get("options_json") or "[]")
-                except Exception:
-                    param["options"] = []
-                param["reference_ranges"] = conn.fetchall(
-                    "SELECT * FROM reference_ranges WHERE parameter_id = ? ORDER BY id",
-                    (param["id"],),
-                )
-            panel["parameters"] = params
+            try:
+                panel["narrative_template"] = json.loads(panel.get("narrative_template_json") or "{}")
+            except Exception:
+                panel["narrative_template"] = {}
+            panel["parameters"] = params_by_panel.get(int(panel["id"]), [])
         return panels
 
 
 def create_panel(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
+        code = data["code"].strip().upper()
         panel_id = conn.insert(
             """
             INSERT INTO test_panels (
-                user_id, code, name, category, price, has_specimen_line, default_specimen, default_method,
-                has_interpretation, interpretation_template, comments_text, end_of_report_text,
-                show_unit_column, page_break_before, sort_order, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                user_id, code, short_name, name, category, panel_type, price, has_specimen_line,
+                default_specimen, default_method, has_interpretation, interpretation_template,
+                narrative_template_json, comments_text, end_of_report_text, show_unit_column,
+                page_break_before, sort_order, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 user_id,
-                data["code"].strip().upper(),
+                code,
+                (data.get("short_name") or code).strip().upper(),
                 data["name"].strip(),
                 data.get("category", "General").strip(),
+                (data.get("panel_type") or "STANDARD").strip().upper(),
                 float(data.get("price", 0.0)),
                 int(bool(data.get("has_specimen_line", False))),
                 data.get("default_specimen", "").strip(),
                 data.get("default_method", "").strip(),
                 int(bool(data.get("has_interpretation", False))),
                 data.get("interpretation_template", "").strip(),
+                json.dumps(data.get("narrative_template") or {}),
                 data.get("comments_text", "").strip(),
                 data.get("end_of_report_text", "").strip(),
                 int(bool(data.get("show_unit_column", True))),
@@ -321,26 +358,30 @@ def create_panel(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
 
 def update_panel(user_id: int, panel_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     with db_session() as conn:
+        code = data["code"].strip().upper()
         conn.execute(
             """
             UPDATE test_panels SET
-                code = ?, name = ?, category = ?, price = ?,
+                code = ?, short_name = ?, name = ?, category = ?, panel_type = ?, price = ?,
                 has_specimen_line = ?, default_specimen = ?, default_method = ?,
-                has_interpretation = ?, interpretation_template = ?, comments_text = ?,
-                end_of_report_text = ?, show_unit_column = ?, page_break_before = ?,
+                has_interpretation = ?, interpretation_template = ?, narrative_template_json = ?,
+                comments_text = ?, end_of_report_text = ?, show_unit_column = ?, page_break_before = ?,
                 sort_order = ?
             WHERE id = ? AND user_id = ?
             """,
             (
-                data["code"].strip().upper(),
+                code,
+                (data.get("short_name") or code).strip().upper(),
                 data["name"].strip(),
                 data.get("category", "General").strip(),
+                (data.get("panel_type") or "STANDARD").strip().upper(),
                 float(data.get("price", 0.0)),
                 int(bool(data.get("has_specimen_line", False))),
                 data.get("default_specimen", "").strip(),
                 data.get("default_method", "").strip(),
                 int(bool(data.get("has_interpretation", False))),
                 data.get("interpretation_template", "").strip(),
+                json.dumps(data.get("narrative_template") or {}),
                 data.get("comments_text", "").strip(),
                 data.get("end_of_report_text", "").strip(),
                 int(bool(data.get("show_unit_column", True))),
@@ -351,6 +392,169 @@ def update_panel(user_id: int, panel_id: int, data: Dict[str, Any]) -> Dict[str,
             ),
         )
     return next(p for p in list_panels(user_id, include_inactive=True) if p["id"] == panel_id)
+
+
+def batch_update_panels_order_short(user_id: int, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Update Test Order Position, Short Name, and Price in bulk (Test Order Arrange & Set Short Name)."""
+    updated = 0
+    with db_session() as conn:
+        for item in items:
+            pid = int(item.get("id") or 0)
+            if not pid:
+                continue
+            fields: List[str] = []
+            vals: List[Any] = []
+            if "sort_order" in item and item["sort_order"] not in (None, ""):
+                fields.append("sort_order = ?")
+                vals.append(int(item["sort_order"]))
+            if "short_name" in item and item["short_name"] is not None:
+                fields.append("short_name = ?")
+                vals.append(str(item["short_name"]).strip().upper())
+            if "price" in item and item["price"] not in (None, ""):
+                fields.append("price = ?")
+                vals.append(round(float(item["price"]), 2))
+            if fields:
+                vals.extend([pid, user_id])
+                conn.execute(f"UPDATE test_panels SET {', '.join(fields)} WHERE id = ? AND user_id = ?", vals)
+                updated += 1
+    return {"ok": True, "updated": updated}
+
+
+# ==================== COMPANY RATE CARDS & MICROBIOLOGY MASTER ====================
+
+def list_companies_with_prices(user_id: int) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        companies = conn.fetchall(
+            "SELECT * FROM company_rate_cards WHERE user_id = ? AND is_active = 1 ORDER BY is_default DESC, id",
+            (user_id,),
+        )
+        all_cp = conn.fetchall(
+            "SELECT company_id, panel_id, custom_price FROM company_panel_prices WHERE user_id = ?",
+            (user_id,),
+        )
+        price_map: Dict[int, Dict[str, float]] = {}
+        for row in all_cp:
+            price_map.setdefault(int(row["company_id"]), {})[str(row["panel_id"])] = float(row["custom_price"])
+        for c in companies:
+            c["panel_prices"] = price_map.get(int(c["id"]), {})
+        return companies
+
+
+def upsert_company(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    code = (data.get("code") or "").strip().upper()
+    name = (data.get("name") or "").strip()
+    if not code or not name:
+        raise ValueError("Company code and name are required")
+    disc = round(float(data.get("discount_percent") or 0.0), 2)
+    is_def = 1 if data.get("is_default") else 0
+    with db_session() as conn:
+        if is_def:
+            conn.execute("UPDATE company_rate_cards SET is_default = 0 WHERE user_id = ?", (user_id,))
+        cid = data.get("id")
+        if cid:
+            conn.execute(
+                """
+                UPDATE company_rate_cards
+                SET code = ?, name = ?, discount_percent = ?, is_default = ?, is_active = 1
+                WHERE id = ? AND user_id = ?
+                """,
+                (code, name, disc, is_def, int(cid), user_id),
+            )
+            company_id = int(cid)
+        else:
+            existing = conn.fetchone("SELECT id FROM company_rate_cards WHERE user_id = ? AND code = ?", (user_id, code))
+            if existing:
+                company_id = int(existing["id"])
+                conn.execute(
+                    "UPDATE company_rate_cards SET name = ?, discount_percent = ?, is_default = ?, is_active = 1 WHERE id = ?",
+                    (name, disc, is_def, company_id),
+                )
+            else:
+                company_id = conn.insert(
+                    """
+                    INSERT INTO company_rate_cards (user_id, code, name, discount_percent, is_default, is_active)
+                    VALUES (?, ?, ?, ?, ?, 1)
+                    """,
+                    (user_id, code, name, disc, is_def),
+                )
+        if "panel_prices" in data and isinstance(data["panel_prices"], dict):
+            _save_company_panel_prices_conn(conn, user_id, company_id, data["panel_prices"])
+    return next(c for c in list_companies_with_prices(user_id) if c["id"] == company_id)
+
+
+def _save_company_panel_prices_conn(conn: DBWrapper, user_id: int, company_id: int, panel_prices: Dict[Any, Any]) -> None:
+    conn.execute("DELETE FROM company_panel_prices WHERE user_id = ? AND company_id = ?", (user_id, company_id))
+    for pid_raw, price_raw in panel_prices.items():
+        if price_raw in (None, ""):
+            continue
+        conn.execute(
+            """
+            INSERT INTO company_panel_prices (user_id, company_id, panel_id, custom_price)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, company_id, int(pid_raw), round(float(price_raw), 2)),
+        )
+
+
+def set_company_panel_prices(user_id: int, company_id: int, panel_prices: Dict[Any, Any]) -> Dict[str, Any]:
+    with db_session() as conn:
+        own = conn.fetchone("SELECT id FROM company_rate_cards WHERE id = ? AND user_id = ?", (company_id, user_id))
+        if not own:
+            raise ValueError("Company rate card not found")
+        _save_company_panel_prices_conn(conn, user_id, company_id, panel_prices)
+    return next(c for c in list_companies_with_prices(user_id) if c["id"] == company_id)
+
+
+def delete_company(user_id: int, company_id: int) -> None:
+    with db_session() as conn:
+        conn.execute("UPDATE company_rate_cards SET is_active = 0 WHERE id = ? AND user_id = ?", (company_id, user_id))
+
+
+def list_microbiology_items(user_id: int, item_type: str = "") -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        if item_type.strip():
+            return conn.fetchall(
+                "SELECT * FROM microbiology_items WHERE user_id = ? AND item_type = ? AND is_active = 1 ORDER BY sort_order, name",
+                (user_id, item_type.strip().upper()),
+            )
+        return conn.fetchall(
+            "SELECT * FROM microbiology_items WHERE user_id = ? AND is_active = 1 ORDER BY item_type, sort_order, name",
+            (user_id,),
+        )
+
+
+def upsert_microbiology_item(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    itype = (data.get("item_type") or "ORGANISM").strip().upper()
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValueError("Item name is required")
+    code = (data.get("code") or "").strip().upper()
+    sorto = int(data.get("sort_order") or 100)
+    with db_session() as conn:
+        mid = data.get("id")
+        if mid:
+            conn.execute(
+                "UPDATE microbiology_items SET item_type = ?, name = ?, code = ?, sort_order = ?, is_active = 1 WHERE id = ? AND user_id = ?",
+                (itype, name, code, sorto, int(mid), user_id),
+            )
+            return conn.fetchone("SELECT * FROM microbiology_items WHERE id = ?", (int(mid),)) or {}
+        existing = conn.fetchone(
+            "SELECT id FROM microbiology_items WHERE user_id = ? AND item_type = ? AND name = ?",
+            (user_id, itype, name),
+        )
+        if existing:
+            conn.execute("UPDATE microbiology_items SET code = ?, sort_order = ?, is_active = 1 WHERE id = ?", (code, sorto, existing["id"]))
+            return conn.fetchone("SELECT * FROM microbiology_items WHERE id = ?", (existing["id"],)) or {}
+        nid = conn.insert(
+            "INSERT INTO microbiology_items (user_id, item_type, name, code, sort_order, is_active) VALUES (?, ?, ?, ?, ?, 1)",
+            (user_id, itype, name, code, sorto),
+        )
+        return conn.fetchone("SELECT * FROM microbiology_items WHERE id = ?", (nid,)) or {}
+
+
+def delete_microbiology_item(user_id: int, item_id: int) -> None:
+    with db_session() as conn:
+        conn.execute("UPDATE microbiology_items SET is_active = 0 WHERE id = ? AND user_id = ?", (item_id, user_id))
 
 
 def _upsert_parameter_conn(
@@ -469,7 +673,8 @@ def _hydrate_report(conn: DBWrapper, row: Dict[str, Any]) -> Dict[str, Any]:
     rep = dict(row)
     panels = conn.fetchall(
         """
-        SELECT rp.*, tp.has_specimen_line, tp.has_interpretation, tp.show_unit_column, tp.end_of_report_text
+        SELECT rp.*, tp.short_name, tp.panel_type, tp.has_specimen_line, tp.has_interpretation,
+               tp.show_unit_column, tp.end_of_report_text
         FROM report_panels rp
         JOIN test_panels tp ON tp.id = rp.panel_id
         WHERE rp.report_id = ?
@@ -478,6 +683,15 @@ def _hydrate_report(conn: DBWrapper, row: Dict[str, Any]) -> Dict[str, Any]:
         (rep["id"],),
     )
     for rp in panels:
+        try:
+            rp["culture_data"] = json.loads(rp.get("culture_data_json") or "{}")
+        except Exception:
+            rp["culture_data"] = {}
+        try:
+            rp["narrative_data"] = json.loads(rp.get("narrative_data_json") or "{}")
+        except Exception:
+            rp["narrative_data"] = {}
+        rp["panel_type"] = (rp.get("panel_type_snapshot") or rp.get("panel_type") or "STANDARD").upper()
         results = []
         for rr in conn.fetchall(
             """
@@ -507,14 +721,18 @@ def list_reports(
     from_date: str = "",
     to_date: str = "",
     payment_mode: str = "",
+    doctor_id: Optional[int] = None,
+    company_id: Optional[int] = None,
+    created_by_username: str = "",
+    panel_type: str = "",
 ) -> List[Dict[str, Any]]:
     with db_session() as conn:
         query = "SELECT * FROM patients_reports WHERE user_id = ?"
         params: List[Any] = [user_id]
         if search.strip():
             like = f"%{search.strip()}%"
-            query += " AND (lab_no LIKE ? OR patient_name LIKE ? OR ref_doctor LIKE ? OR phone LIKE ?)"
-            params.extend([like, like, like, like])
+            query += " AND (lab_no LIKE ? OR patient_name LIKE ? OR ref_doctor LIKE ? OR phone LIKE ? OR company_name LIKE ?)"
+            params.extend([like, like, like, like, like])
         if status.strip():
             query += " AND status = ?"
             params.append(status.strip().upper())
@@ -527,14 +745,52 @@ def list_reports(
         if payment_mode.strip():
             query += " AND payment_mode = ?"
             params.append(payment_mode.strip().upper())
-        query += " ORDER BY id DESC LIMIT 300"
+        if doctor_id:
+            query += " AND doctor_id = ?"
+            params.append(int(doctor_id))
+        if company_id:
+            query += " AND company_id = ?"
+            params.append(int(company_id))
+        if created_by_username.strip():
+            query += " AND LOWER(created_by_username) = ?"
+            params.append(created_by_username.strip().lower())
+        if panel_type.strip():
+            query += """
+                AND id IN (
+                    SELECT rp.report_id FROM report_panels rp
+                    JOIN test_panels tp ON tp.id = rp.panel_id
+                    WHERE rp.panel_type_snapshot = ? OR tp.panel_type = ?
+                )
+            """
+            pt = panel_type.strip().upper()
+            params.extend([pt, pt])
+        query += " ORDER BY id DESC LIMIT 500"
         rows = conn.fetchall(query, params)
+        if not rows:
+            return []
+
+        rep_ids = [int(r["id"]) for r in rows]
+        ph = ",".join("?" for _ in rep_ids)
+        rp_rows = conn.fetchall(
+            f"""
+            SELECT report_id, panel_name_snapshot, price_snapshot, panel_type_snapshot
+            FROM report_panels
+            WHERE report_id IN ({ph})
+            ORDER BY sort_order, id
+            """,
+            rep_ids,
+        )
+        names_by_rep: Dict[int, List[str]] = {}
+        types_by_rep: Dict[int, List[str]] = {}
+        for pr in rp_rows:
+            rid = int(pr["report_id"])
+            names_by_rep.setdefault(rid, []).append(pr["panel_name_snapshot"])
+            types_by_rep.setdefault(rid, []).append((pr.get("panel_type_snapshot") or "STANDARD").upper())
+
         for d in rows:
-            p_rows = conn.fetchall(
-                "SELECT panel_name_snapshot, price_snapshot FROM report_panels WHERE report_id = ? ORDER BY sort_order, id",
-                (d["id"],),
-            )
-            d["panel_names"] = [x["panel_name_snapshot"] for x in p_rows]
+            rid = int(d["id"])
+            d["panel_names"] = names_by_rep.get(rid, [])
+            d["panel_types"] = types_by_rep.get(rid, [])
         return rows
 
 
@@ -606,6 +862,28 @@ def _evaluate_panel_results_conn(
         )
 
 
+def _resolve_company_panel_price_conn(
+    conn: DBWrapper, user_id: int, company_id: Optional[int], panel_row: Dict[str, Any]
+) -> float:
+    base_price = float(panel_row.get("price") or 0.0)
+    if not company_id:
+        return base_price
+    cp = conn.fetchone(
+        "SELECT custom_price FROM company_panel_prices WHERE user_id = ? AND company_id = ? AND panel_id = ?",
+        (user_id, int(company_id), int(panel_row["id"])),
+    )
+    if cp is not None:
+        return round(float(cp["custom_price"]), 2)
+    comp = conn.fetchone(
+        "SELECT discount_percent FROM company_rate_cards WHERE id = ? AND user_id = ?",
+        (int(company_id), user_id),
+    )
+    if comp and float(comp.get("discount_percent") or 0.0) > 0:
+        disc = float(comp["discount_percent"])
+        return round(max(0.0, base_price * (1.0 - disc / 100.0)), 2)
+    return base_price
+
+
 def _add_panel_to_report_conn(
     conn: DBWrapper,
     user_id: int,
@@ -616,28 +894,60 @@ def _add_panel_to_report_conn(
     page_group: Optional[int] = None,
     sort_order: int = 100,
     custom_price: Optional[float] = None,
+    company_id: Optional[int] = None,
 ) -> int:
     p_row = conn.fetchone("SELECT * FROM test_panels WHERE id = ? AND user_id = ?", (panel_id, user_id))
     if not p_row:
         raise ValueError(f"Panel {panel_id} not found")
     pg = page_group if page_group is not None else (2 if p_row["page_break_before"] else 1)
-    price_val = round(float(custom_price), 2) if custom_price not in (None, "") else float(p_row.get("price") or 0.0)
+    if custom_price not in (None, ""):
+        price_val = round(float(custom_price), 2)
+    else:
+        price_val = _resolve_company_panel_price_conn(conn, user_id, company_id, p_row)
+
+    ptype = (p_row.get("panel_type") or "STANDARD").upper()
+    culture_default: Dict[str, Any] = {}
+    if ptype == "CULTURE":
+        culture_default = {
+            "specimen": p_row.get("default_specimen") or "Clinical Specimen",
+            "gram_stain": "Occasional pus cells seen.",
+            "colony_count": "> 1,00,000 CFU/ml (Significant Bacteriuria)",
+            "organism": "No pathogenic organism isolated after 48 hrs incubation",
+            "growth_notes": "",
+            "antibiotics": [],
+        }
+
+    narrative_default_str = p_row.get("narrative_template_json") or "{}"
+    if ptype in ("HISTOPATHOLOGY", "NARRATIVE") and narrative_default_str in ("", "{}"):
+        narrative_default_str = json.dumps({
+            "specimen": p_row.get("default_specimen") or "",
+            "clinical_history": "",
+            "gross": "",
+            "microscopic": "",
+            "impression": p_row.get("interpretation_template") or "",
+            "notes": p_row.get("comments_text") or "",
+        })
+
     rp_id = conn.insert(
         """
         INSERT INTO report_panels (
-            report_id, panel_id, panel_name_snapshot, price_snapshot, specimen, method,
-            interpretation, comments, reported_at, page_group, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            report_id, panel_id, panel_name_snapshot, panel_type_snapshot, price_snapshot,
+            specimen, method, interpretation, comments, culture_data_json, narrative_data_json,
+            reported_at, page_group, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             report_id,
             panel_id,
             p_row["name"],
+            ptype,
             price_val,
             p_row["default_specimen"],
             p_row["default_method"],
             p_row["interpretation_template"],
             p_row["comments_text"],
+            json.dumps(culture_default),
+            narrative_default_str,
             now_display(),
             pg,
             sort_order,
@@ -748,16 +1058,36 @@ def _compute_billing_conn(
     }
 
 
-def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+def _resolve_company_conn(conn: DBWrapper, user_id: int, company_id: Optional[int], company_name: str) -> tuple[Optional[int], str]:
+    c_row = None
+    if company_id:
+        c_row = conn.fetchone("SELECT id, name FROM company_rate_cards WHERE id = ? AND user_id = ?", (int(company_id), user_id))
+    if not c_row and company_name.strip():
+        c_row = conn.fetchone("SELECT id, name FROM company_rate_cards WHERE user_id = ? AND (code = ? OR name = ?)", (user_id, company_name.strip().upper(), company_name.strip()))
+    if not c_row:
+        c_row = conn.fetchone("SELECT id, name FROM company_rate_cards WHERE user_id = ? AND is_default = 1 ORDER BY id LIMIT 1", (user_id,))
+    if c_row:
+        return int(c_row["id"]), str(c_row["name"])
+    return None, (company_name.strip() or "GENERAL")
+
+
+def create_report(
+    user_id: int,
+    data: Dict[str, Any],
+    *,
+    actor_user_id: Optional[int] = None,
+    actor_username: str = "",
+) -> Dict[str, Any]:
     now = now_iso()
     with db_session() as conn:
         lab_no = (data.get("lab_no") or "").strip()
         if not lab_no:
-            s_row = conn.fetchone("SELECT next_lab_no FROM lab_settings WHERE user_id = ?", (user_id,))
+            s_row = conn.fetchone("SELECT next_lab_no, lab_no_prefix FROM lab_settings WHERE user_id = ?", (user_id,))
             next_no = int(s_row["next_lab_no"]) if s_row else 1
-            while conn.fetchone("SELECT 1 AS ok FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, str(next_no))):
+            prefix = (s_row.get("lab_no_prefix") or "") if s_row else ""
+            while conn.fetchone("SELECT 1 AS ok FROM patients_reports WHERE user_id = ? AND lab_no = ?", (user_id, f"{prefix}{next_no}")):
                 next_no += 1
-            lab_no = str(next_no)
+            lab_no = f"{prefix}{next_no}"
             conn.execute("UPDATE lab_settings SET next_lab_no = ? WHERE user_id = ?", (next_no + 1, user_id))
 
         sex = (data.get("sex") or "M").strip().upper()
@@ -774,6 +1104,10 @@ def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
             else doc_comm_pct
         )
 
+        comp_id, comp_name = _resolve_company_conn(
+            conn, user_id, data.get("company_id"), data.get("company_name", "GENERAL")
+        )
+
         coll_date = data.get("collection_date") or today_display()
         rep_date = data.get("reported_date") or now_display()
         iso_date = display_to_iso_date(coll_date)
@@ -783,8 +1117,9 @@ def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
             INSERT INTO patients_reports (
                 user_id, lab_no, patient_name, age_value, age_unit, sex, phone, address,
                 doctor_id, ref_doctor, collection_date, reported_date, report_date_iso,
-                status, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, notes, company_id, company_name, created_by_user_id, created_by_username,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -802,6 +1137,10 @@ def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 iso_date,
                 data.get("status", "PENDING"),
                 data.get("notes", ""),
+                comp_id,
+                comp_name,
+                actor_user_id or user_id,
+                actor_username or data.get("created_by_username", ""),
                 now,
                 now,
             ),
@@ -820,6 +1159,7 @@ def create_report(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 age_years,
                 sort_order=idx * 10,
                 custom_price=float(c_price) if c_price not in (None, "") else None,
+                company_id=comp_id,
             )
 
         paid_raw = data.get("paid_amount")
@@ -884,6 +1224,13 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
             )
         )
 
+        comp_id, comp_name = _resolve_company_conn(
+            conn,
+            user_id,
+            data.get("company_id", existing.get("company_id")),
+            data.get("company_name", existing.get("company_name", "GENERAL")),
+        )
+
         coll_date = data.get("collection_date", existing["collection_date"])
         iso_date = display_to_iso_date(coll_date)
 
@@ -892,7 +1239,8 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
             UPDATE patients_reports SET
                 lab_no = ?, patient_name = ?, age_value = ?, age_unit = ?, sex = ?,
                 phone = ?, address = ?, doctor_id = ?, ref_doctor = ?, collection_date = ?,
-                reported_date = ?, report_date_iso = ?, status = ?, notes = ?, updated_at = ?
+                reported_date = ?, report_date_iso = ?, status = ?, notes = ?,
+                company_id = ?, company_name = ?, updated_at = ?
             WHERE id = ? AND user_id = ?
             """,
             (
@@ -910,6 +1258,8 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
                 iso_date,
                 data.get("status", existing["status"]),
                 data.get("notes", existing["notes"]),
+                comp_id,
+                comp_name,
                 now,
                 report_id,
                 user_id,
@@ -938,6 +1288,7 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
                         age_years,
                         sort_order=idx * 10,
                         custom_price=float(c_price) if c_price not in (None, "") else None,
+                        company_id=comp_id,
                     )
                     panels_changed = True
                 elif c_price not in (None, ""):
@@ -950,46 +1301,36 @@ def update_report(user_id: int, report_id: int, data: Dict[str, Any]) -> Dict[st
             rp_id = p_upd.get("id")
             if not rp_id:
                 continue
+            culture_json = json.dumps(p_upd["culture_data"]) if "culture_data" in p_upd else None
+            narrative_json = json.dumps(p_upd["narrative_data"]) if "narrative_data" in p_upd else None
             price_override = p_upd.get("price_snapshot")
+            update_cols = [
+                "specimen = ?", "method = ?", "interpretation = ?",
+                "comments = ?", "reported_at = ?", "page_group = ?",
+            ]
+            update_vals: List[Any] = [
+                p_upd.get("specimen", ""),
+                p_upd.get("method", ""),
+                p_upd.get("interpretation", ""),
+                p_upd.get("comments", ""),
+                p_upd.get("reported_at", now_display()),
+                int(p_upd.get("page_group", 1)),
+            ]
             if price_override not in (None, ""):
-                conn.execute(
-                    """
-                    UPDATE report_panels SET
-                        specimen = ?, method = ?, interpretation = ?, comments = ?,
-                        reported_at = ?, page_group = ?, price_snapshot = ?
-                    WHERE id = ? AND report_id = ?
-                    """,
-                    (
-                        p_upd.get("specimen", ""),
-                        p_upd.get("method", ""),
-                        p_upd.get("interpretation", ""),
-                        p_upd.get("comments", ""),
-                        p_upd.get("reported_at", now_display()),
-                        int(p_upd.get("page_group", 1)),
-                        round(float(price_override), 2),
-                        rp_id,
-                        report_id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE report_panels SET
-                        specimen = ?, method = ?, interpretation = ?, comments = ?,
-                        reported_at = ?, page_group = ?
-                    WHERE id = ? AND report_id = ?
-                    """,
-                    (
-                        p_upd.get("specimen", ""),
-                        p_upd.get("method", ""),
-                        p_upd.get("interpretation", ""),
-                        p_upd.get("comments", ""),
-                        p_upd.get("reported_at", now_display()),
-                        int(p_upd.get("page_group", 1)),
-                        rp_id,
-                        report_id,
-                    ),
-                )
+                update_cols.append("price_snapshot = ?")
+                update_vals.append(round(float(price_override), 2))
+            if culture_json is not None:
+                update_cols.append("culture_data_json = ?")
+                update_vals.append(culture_json)
+            if narrative_json is not None:
+                update_cols.append("narrative_data_json = ?")
+                update_vals.append(narrative_json)
+            update_vals.extend([rp_id, report_id])
+            conn.execute(
+                f"UPDATE report_panels SET {', '.join(update_cols)} WHERE id = ? AND report_id = ?",
+                update_vals,
+            )
+
             for r_upd in p_upd.get("results", []):
                 rr_id = r_upd.get("id")
                 if not rr_id:
@@ -1365,14 +1706,18 @@ def import_user_backup(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
                 new_rp_id = conn.insert(
                     """
                     INSERT INTO report_panels (
-                        report_id, panel_id, panel_name_snapshot, price_snapshot, specimen, method,
-                        interpretation, comments, reported_at, page_group, sort_order
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        report_id, panel_id, panel_name_snapshot, panel_type_snapshot, price_snapshot,
+                        specimen, method, interpretation, comments, culture_data_json, narrative_data_json,
+                        reported_at, page_group, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rep_id, matched_p["id"], rp.get("panel_name_snapshot", matched_p["name"]),
+                        rp.get("panel_type_snapshot", matched_p.get("panel_type", "STANDARD")),
                         float(rp.get("price_snapshot", matched_p["price"])), rp.get("specimen", ""),
                         rp.get("method", ""), rp.get("interpretation", ""), rp.get("comments", ""),
+                        rp.get("culture_data_json", json.dumps(rp.get("culture_data") or {})),
+                        rp.get("narrative_data_json", json.dumps(rp.get("narrative_data") or {})),
                         rp.get("reported_at", ""), int(rp.get("page_group", 1)), int(rp.get("sort_order", 100)),
                     ),
                 )
@@ -1402,3 +1747,208 @@ def import_user_backup(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             restored_reports += 1
 
     return {"ok": True, "restored_doctors": restored_doctors, "restored_reports": restored_reports}
+
+
+# ==================== MIS REPORTS & UTILITIES ====================
+
+def get_mis_report_data(
+    user_id: int,
+    report_type: str,
+    *,
+    from_date: str = "",
+    to_date: str = "",
+    doctor_id: Optional[int] = None,
+    company_id: Optional[int] = None,
+    username: str = "",
+    search: str = "",
+    status: str = "",
+) -> Dict[str, Any]:
+    rtype = (report_type or "date_collection").strip().lower()
+    with db_session() as conn:
+        base_where = "WHERE pr.user_id = ?"
+        base_params: List[Any] = [user_id]
+        if from_date.strip():
+            base_where += " AND pr.report_date_iso >= ?"
+            base_params.append(from_date.strip())
+        if to_date.strip():
+            base_where += " AND pr.report_date_iso <= ?"
+            base_params.append(to_date.strip())
+        if doctor_id:
+            base_where += " AND pr.doctor_id = ?"
+            base_params.append(int(doctor_id))
+        if company_id:
+            base_where += " AND pr.company_id = ?"
+            base_params.append(int(company_id))
+        if username.strip():
+            base_where += " AND LOWER(pr.created_by_username) = ?"
+            base_params.append(username.strip().lower())
+        if status.strip():
+            base_where += " AND pr.status = ?"
+            base_params.append(status.strip().upper())
+        if search.strip():
+            like = f"%{search.strip()}%"
+            base_where += " AND (pr.lab_no LIKE ? OR pr.patient_name LIKE ? OR pr.ref_doctor LIKE ? OR pr.phone LIKE ? OR pr.company_name LIKE ?)"
+            base_params.extend([like, like, like, like, like])
+
+        if rtype == "due_receive":
+            base_where += " AND pr.due_amount > 0"
+        elif rtype == "culture_reports":
+            base_where += " AND pr.id IN (SELECT rp.report_id FROM report_panels rp WHERE rp.panel_type_snapshot = 'CULTURE')"
+
+        rows = conn.fetchall(
+            f"SELECT pr.* FROM patients_reports pr {base_where} ORDER BY pr.report_date_iso DESC, pr.id DESC LIMIT 1000",
+            base_params,
+        )
+
+        # Attach panel names & prices cleanly in 1 query
+        if rows:
+            rep_ids = [int(r["id"]) for r in rows]
+            ph = ",".join("?" for _ in rep_ids)
+            rp_rows = conn.fetchall(
+                f"SELECT * FROM report_panels WHERE report_id IN ({ph}) ORDER BY sort_order, id",
+                rep_ids,
+            )
+        else:
+            rp_rows = []
+
+        rp_by_rep: Dict[int, List[Dict[str, Any]]] = {}
+        for pr in rp_rows:
+            rp_by_rep.setdefault(int(pr["report_id"]), []).append(pr)
+
+        for r in rows:
+            rps = rp_by_rep.get(int(r["id"]), [])
+            r["panel_names"] = [x["panel_name_snapshot"] for x in rps]
+            # Attach organism info for culture MIS view
+            organisms = []
+            for x in rps:
+                if (x.get("panel_type_snapshot") or "").upper() == "CULTURE":
+                    try:
+                        cdata = json.loads(x.get("culture_data_json") or "{}")
+                        if cdata.get("organism"):
+                            organisms.append(cdata["organism"])
+                    except Exception:
+                        pass
+            r["culture_organisms"] = organisms
+
+        summary = {
+            "count": len(rows),
+            "total_gross": round(sum(float(x.get("gross_amount") or 0) for x in rows), 2),
+            "total_discount": round(sum(float(x.get("discount_amount") or 0) for x in rows), 2),
+            "total_net": round(sum(float(x.get("net_amount") or 0) for x in rows), 2),
+            "total_paid": round(sum(float(x.get("paid_amount") or 0) for x in rows), 2),
+            "total_due": round(sum(float(x.get("due_amount") or 0) for x in rows), 2),
+            "total_commission": round(sum(float(x.get("commission_amount") or 0) for x in rows), 2),
+        }
+
+        if rtype == "dr_collection":
+            dr_map: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                key = r.get("ref_doctor") or "SELF"
+                entry = dr_map.setdefault(key, {
+                    "ref_doctor": key,
+                    "doctor_id": r.get("doctor_id"),
+                    "patient_count": 0,
+                    "gross_amount": 0.0,
+                    "discount_amount": 0.0,
+                    "net_amount": 0.0,
+                    "paid_amount": 0.0,
+                    "due_amount": 0.0,
+                    "commission_amount": 0.0,
+                })
+                entry["patient_count"] += 1
+                entry["gross_amount"] = round(entry["gross_amount"] + float(r.get("gross_amount") or 0), 2)
+                entry["discount_amount"] = round(entry["discount_amount"] + float(r.get("discount_amount") or 0), 2)
+                entry["net_amount"] = round(entry["net_amount"] + float(r.get("net_amount") or 0), 2)
+                entry["paid_amount"] = round(entry["paid_amount"] + float(r.get("paid_amount") or 0), 2)
+                entry["due_amount"] = round(entry["due_amount"] + float(r.get("due_amount") or 0), 2)
+                entry["commission_amount"] = round(entry["commission_amount"] + float(r.get("commission_amount") or 0), 2)
+            return {"report_type": rtype, "summary": summary, "grouped_rows": sorted(dr_map.values(), key=lambda x: x["net_amount"], reverse=True), "rows": rows}
+
+        if rtype == "test_collection":
+            test_map: Dict[str, Dict[str, Any]] = {}
+            for rp in rp_rows:
+                key = rp["panel_name_snapshot"]
+                entry = test_map.setdefault(key, {
+                    "test_name": key,
+                    "panel_id": rp["panel_id"],
+                    "test_count": 0,
+                    "total_amount": 0.0,
+                })
+                entry["test_count"] += 1
+                entry["total_amount"] = round(entry["total_amount"] + float(rp.get("price_snapshot") or 0), 2)
+            return {"report_type": rtype, "summary": summary, "grouped_rows": sorted(test_map.values(), key=lambda x: x["test_count"], reverse=True), "rows": rows}
+
+        if rtype == "user_collection":
+            u_map: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                key = r.get("created_by_username") or "owner"
+                entry = u_map.setdefault(key, {
+                    "username": key,
+                    "patient_count": 0,
+                    "gross_amount": 0.0,
+                    "discount_amount": 0.0,
+                    "net_amount": 0.0,
+                    "paid_amount": 0.0,
+                    "due_amount": 0.0,
+                })
+                entry["patient_count"] += 1
+                entry["gross_amount"] = round(entry["gross_amount"] + float(r.get("gross_amount") or 0), 2)
+                entry["discount_amount"] = round(entry["discount_amount"] + float(r.get("discount_amount") or 0), 2)
+                entry["net_amount"] = round(entry["net_amount"] + float(r.get("net_amount") or 0), 2)
+                entry["paid_amount"] = round(entry["paid_amount"] + float(r.get("paid_amount") or 0), 2)
+                entry["due_amount"] = round(entry["due_amount"] + float(r.get("due_amount") or 0), 2)
+            return {"report_type": rtype, "summary": summary, "grouped_rows": sorted(u_map.values(), key=lambda x: x["paid_amount"], reverse=True), "rows": rows}
+
+        if rtype == "company_search":
+            c_map: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                key = r.get("company_name") or "GENERAL"
+                entry = c_map.setdefault(key, {
+                    "company_name": key,
+                    "patient_count": 0,
+                    "net_amount": 0.0,
+                    "paid_amount": 0.0,
+                    "due_amount": 0.0,
+                })
+                entry["patient_count"] += 1
+                entry["net_amount"] = round(entry["net_amount"] + float(r.get("net_amount") or 0), 2)
+                entry["paid_amount"] = round(entry["paid_amount"] + float(r.get("paid_amount") or 0), 2)
+                entry["due_amount"] = round(entry["due_amount"] + float(r.get("due_amount") or 0), 2)
+            return {"report_type": rtype, "summary": summary, "grouped_rows": list(c_map.values()), "rows": rows}
+
+        return {"report_type": rtype, "summary": summary, "grouped_rows": [], "rows": rows}
+
+
+def delete_reports_by_date_range(user_id: int, from_date: str, to_date: str) -> Dict[str, Any]:
+    if not from_date.strip() or not to_date.strip():
+        raise ValueError("Both From Date and To Date are required")
+    with db_session() as conn:
+        cnt = int(
+            conn.fetchscalar(
+                "SELECT COUNT(*) FROM patients_reports WHERE user_id = ? AND report_date_iso >= ? AND report_date_iso <= ?",
+                (user_id, from_date.strip(), to_date.strip()),
+                0,
+            ) or 0
+        )
+        conn.execute(
+            "DELETE FROM patients_reports WHERE user_id = ? AND report_date_iso >= ? AND report_date_iso <= ?",
+            (user_id, from_date.strip(), to_date.strip()),
+        )
+    return {"ok": True, "deleted_count": cnt}
+
+
+def year_end_rollover(
+    user_id: int, *, financial_year: str, lab_no_prefix: str = "", reset_lab_no: bool = True
+) -> Dict[str, Any]:
+    with db_session() as conn:
+        if reset_lab_no:
+            conn.execute(
+                "UPDATE lab_settings SET financial_year = ?, lab_no_prefix = ?, next_lab_no = 1 WHERE user_id = ?",
+                (financial_year.strip(), lab_no_prefix.strip(), user_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE lab_settings SET financial_year = ?, lab_no_prefix = ? WHERE user_id = ?",
+                (financial_year.strip(), lab_no_prefix.strip(), user_id),
+            )
+        return conn.fetchone("SELECT * FROM lab_settings WHERE user_id = ?", (user_id,)) or {}

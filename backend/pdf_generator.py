@@ -53,9 +53,12 @@ def generate_report_pdf(report: Dict[str, Any], settings: Dict[str, Any]) -> byt
     c = canvas.Canvas(buf, pagesize=A4)
     c.setTitle(f"Lab Report - {report['lab_no']} - {report['patient_name']}")
 
-    # Group panels by page_group
+    # Filter out pure billing CHARGE items from clinical lab report; group remaining by page_group
     groups_map: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for p in report.get("panels", []):
+        ptype = (p.get("panel_type") or p.get("panel_type_snapshot") or "STANDARD").upper()
+        if ptype == "CHARGE":
+            continue
         pg = int(p.get("page_group") or 1)
         groups_map[pg].append(p)
 
@@ -173,75 +176,172 @@ def generate_report_pdf(report: Dict[str, Any], settings: Dict[str, Any]) -> byt
             c.line((page_w - title_w) / 2, y - 1.5, (page_w + title_w) / 2, y - 1.5)
             y -= 7 * mm
 
-            # Column positions
             col_param = left_m + 1 * mm
             col_colon = left_m + 66 * mm
             col_res = left_m + 69 * mm
             col_unit = left_m + 91 * mm
             col_norm = left_m + 128 * mm
 
-            show_unit = bool(panel.get("show_unit_column", 1))
+            ptype = (panel.get("panel_type") or panel.get("panel_type_snapshot") or "STANDARD").upper()
 
-            # Table header
-            c.setFont("Times-Roman", 9.5)
-            c.drawString(col_param, y, "PARAMETER")
-            c.drawString(col_res, y, "RESULT")
-            if show_unit:
-                c.drawString(col_unit, y, "UNIT")
-            c.drawString(col_norm, y, "NORMAL RANGE")
-            y -= 5 * mm
-
-            # Specimen / Method line if present
-            specimen = (panel.get("specimen") or "").strip()
-            method = (panel.get("method") or "").strip()
-            if specimen or method:
-                c.setFont("Times-Roman", 9.5)
-                spec_lbl = f"Specimen :{specimen}, Method" if specimen else "Method"
-                c.drawString(col_param, y, spec_lbl)
-                c.drawString(col_colon, y, ":")
-                c.drawString(col_res, y, method)
-                y -= 6.5 * mm
-
-            last_group = ""
-            for res in panel.get("results", []):
-                if y < 56 * mm:
-                    c.showPage()
-                    y = draw_page_header_and_footer([panel])
-
-                grp = (res.get("group_header") or "").strip()
-                if grp and grp != last_group:
-                    if last_group == "":
-                        y -= 2 * mm
+            if ptype == "CULTURE":
+                cdata = panel.get("culture_data") or {}
+                meta_rows = [
+                    ("Specimen", cdata.get("specimen") or panel.get("specimen") or ""),
+                    ("Method", panel.get("method") or "Aerobic Culture & Sensitivity"),
+                    ("Gram Stain / Smear", cdata.get("gram_stain") or ""),
+                    ("Colony Count / Growth", cdata.get("colony_count") or ""),
+                    ("Organism Isolated", cdata.get("organism") or ""),
+                ]
+                for lbl, val in meta_rows:
+                    if not str(val).strip():
+                        continue
+                    if y < 56 * mm:
+                        c.showPage()
+                        y = draw_page_header_and_footer([panel])
                     c.setFont("Times-Roman", 9.5)
-                    c.drawString(col_param, y, grp)
-                    y -= 6 * mm
-                    last_group = grp
+                    c.drawString(col_param, y, lbl)
+                    c.drawString(col_colon - 10 * mm, y, ":")
+                    c.setFont("Times-Bold" if lbl == "Organism Isolated" else "Times-Roman", 9.5)
+                    for line in _wrap_text(c, str(val), content_w - 60 * mm, "Times-Bold" if lbl == "Organism Isolated" else "Times-Roman", 9.5):
+                        c.drawString(col_colon - 6 * mm, y, line)
+                        y -= 5.2 * mm
+                    y -= 0.8 * mm
 
+                antibiotics = cdata.get("antibiotics") or []
+                if antibiotics:
+                    y -= 2 * mm
+                    if y < 60 * mm:
+                        c.showPage()
+                        y = draw_page_header_and_footer([panel])
+                    c.setFont("Times-Bold", 9.5)
+                    c.drawString(col_param, y, "ANTIBIOTIC SENSITIVITY PATTERN:")
+                    y -= 5.5 * mm
+                    c.setFont("Times-Bold", 9)
+                    c.drawString(col_param, y, "Antibiotic")
+                    c.drawString(left_m + 95 * mm, y, "Sensitivity")
+                    c.drawString(left_m + 135 * mm, y, "MIC / Note")
+                    y -= 2 * mm
+                    c.setLineWidth(0.5)
+                    c.line(col_param, y, right_m, y)
+                    y -= 4.5 * mm
+                    for ab in antibiotics:
+                        if not ab.get("name"):
+                            continue
+                        if y < 56 * mm:
+                            c.showPage()
+                            y = draw_page_header_and_footer([panel])
+                        sens = str(ab.get("sensitivity") or "S").upper()
+                        sens_label = {"S": "SENSITIVE (S)", "I": "INTERMEDIATE (I)", "R": "RESISTANT (R)"}.get(sens, sens)
+                        c.setFont("Times-Roman", 9.2)
+                        c.drawString(col_param, y, str(ab.get("name", "")))
+                        c.setFont("Times-Bold" if sens == "S" else "Times-Roman", 9.2)
+                        c.drawString(left_m + 95 * mm, y, sens_label)
+                        c.setFont("Times-Roman", 9)
+                        c.drawString(left_m + 135 * mm, y, str(ab.get("mic") or ""))
+                        y -= 5.2 * mm
+                if cdata.get("growth_notes"):
+                    y -= 2 * mm
+                    c.setFont("Times-Roman", 9)
+                    for wline in _wrap_text(c, f"Note: {cdata['growth_notes']}", content_w - 4 * mm, "Times-Roman", 9):
+                        c.drawString(col_param, y, wline)
+                        y -= 4.2 * mm
+
+            elif ptype in ("HISTOPATHOLOGY", "NARRATIVE"):
+                ndata = panel.get("narrative_data") or {}
+                sections = [
+                    ("Specimen Received", ndata.get("specimen") or panel.get("specimen") or ""),
+                    ("Clinical History", ndata.get("clinical_history") or ""),
+                    ("Gross Examination", ndata.get("gross") or ""),
+                    ("Microscopic Examination", ndata.get("microscopic") or ""),
+                    ("IMPRESSION / DIAGNOSIS", ndata.get("impression") or panel.get("interpretation") or ""),
+                    ("Advice / Notes", ndata.get("notes") or ""),
+                ]
+                for heading, body in sections:
+                    if not str(body).strip():
+                        continue
+                    if y < 60 * mm:
+                        c.showPage()
+                        y = draw_page_header_and_footer([panel])
+                    is_imp = heading.startswith("IMPRESSION")
+                    c.setFont("Times-Bold", 9.8 if is_imp else 9.5)
+                    c.drawString(col_param, y, f"{heading}:")
+                    y -= 4.8 * mm
+                    font_use = "Times-Bold" if is_imp else "Times-Roman"
+                    c.setFont(font_use, 9.5)
+                    for raw_line in str(body).splitlines():
+                        for wline in _wrap_text(c, raw_line.strip(), content_w - 6 * mm, font_use, 9.5):
+                            if y < 56 * mm:
+                                c.showPage()
+                                y = draw_page_header_and_footer([panel])
+                                c.setFont(font_use, 9.5)
+                            c.drawString(col_param + 2 * mm, y, wline)
+                            y -= 4.6 * mm
+                    y -= 2.5 * mm
+
+            else:
+                show_unit = bool(panel.get("show_unit_column", 1))
+
+                # Table header
                 c.setFont("Times-Roman", 9.5)
-                c.drawString(col_param, y, str(res.get("parameter_name", "")))
-                c.drawString(col_colon, y, ":")
+                c.drawString(col_param, y, "PARAMETER")
+                c.drawString(col_res, y, "RESULT")
+                if show_unit:
+                    c.drawString(col_unit, y, "UNIT")
+                c.drawString(col_norm, y, "NORMAL RANGE")
+                y -= 5 * mm
 
-                val_str = str(res.get("result_value", "") or "")
-                is_abn = bool(res.get("is_abnormal", 0))
-                c.setFont("Times-Bold" if is_abn else "Times-Roman", 9.5)
-                c.drawString(col_res, y, val_str)
+                # Specimen / Method line if present
+                specimen = (panel.get("specimen") or "").strip()
+                method = (panel.get("method") or "").strip()
+                if specimen or method:
+                    c.setFont("Times-Roman", 9.5)
+                    spec_lbl = f"Specimen :{specimen}, Method" if specimen else "Method"
+                    c.drawString(col_param, y, spec_lbl)
+                    c.drawString(col_colon, y, ":")
+                    c.drawString(col_res, y, method)
+                    y -= 6.5 * mm
 
-                c.setFont("Times-Roman", 9.5)
-                if show_unit and res.get("unit"):
-                    c.drawString(col_unit, y, str(res.get("unit", "")))
-                if res.get("normal_range_text"):
-                    c.drawString(col_norm, y, str(res.get("normal_range_text", "")))
-                y -= 6.2 * mm
+                last_group = ""
+                for res in panel.get("results", []):
+                    if y < 56 * mm:
+                        c.showPage()
+                        y = draw_page_header_and_footer([panel])
 
-            # Interpretation
-            interp = (panel.get("interpretation") or "").strip()
-            if interp:
-                y -= 1 * mm
-                c.setFont("Times-Roman", 9.5)
-                c.drawString(col_param, y, "Interpretation")
-                c.drawString(col_colon, y, ":")
-                c.drawString(col_res, y, interp)
-                y -= 6.5 * mm
+                    grp = (res.get("group_header") or "").strip()
+                    if grp and grp != last_group:
+                        if last_group == "":
+                            y -= 2 * mm
+                        c.setFont("Times-Roman", 9.5)
+                        c.drawString(col_param, y, grp)
+                        y -= 6 * mm
+                        last_group = grp
+
+                    c.setFont("Times-Roman", 9.5)
+                    c.drawString(col_param, y, str(res.get("parameter_name", "")))
+                    c.drawString(col_colon, y, ":")
+
+                    val_str = str(res.get("result_value", "") or "")
+                    is_abn = bool(res.get("is_abnormal", 0))
+                    c.setFont("Times-Bold" if is_abn else "Times-Roman", 9.5)
+                    c.drawString(col_res, y, val_str)
+
+                    c.setFont("Times-Roman", 9.5)
+                    if show_unit and res.get("unit"):
+                        c.drawString(col_unit, y, str(res.get("unit", "")))
+                    if res.get("normal_range_text"):
+                        c.drawString(col_norm, y, str(res.get("normal_range_text", "")))
+                    y -= 6.2 * mm
+
+                # Interpretation
+                interp = (panel.get("interpretation") or "").strip()
+                if interp:
+                    y -= 1 * mm
+                    c.setFont("Times-Roman", 9.5)
+                    c.drawString(col_param, y, "Interpretation")
+                    c.drawString(col_colon, y, ":")
+                    c.drawString(col_res, y, interp)
+                    y -= 6.5 * mm
 
             # Comments
             comments = (panel.get("comments") or "").strip()

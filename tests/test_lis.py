@@ -253,3 +253,131 @@ def test_live_tcp_hl7_ingestion_for_demo_user(client: TestClient):
     assert hb["is_abnormal"] == 1
     assert hb["source"] == "MACHINE"
     assert wbc["result_value"] == "8200"
+
+
+def test_catalog_company_culture_hp_mis_and_utilities(client: TestClient):
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "username": "full_suite_lab",
+            "password": "pass1234",
+            "full_name": "Main Owner",
+            "lab_name": "SUPREME DIAGNOSTICS",
+        },
+    ).json()
+    tok = reg["token"]
+    hdr = _auth_headers(tok)
+
+    # 1. Verify full 220+ test catalog provisioned automatically
+    panels = client.get("/api/panels", headers=hdr).json()
+    assert len(panels) >= 180
+    codes = {p["code"] for p in panels}
+    for req_code in ("CBC", "WIDAL", "TFT", "HBA1C", "CS_URINE", "HP_BIOPSY", "PS_COMMENTS", "FDP", "HBEAG", "CHG_ECG"):
+        assert req_code in codes
+
+    # 2. Company Rate Cards + custom panel pricing
+    comp = client.post(
+        "/api/companies",
+        headers=hdr,
+        json={"code": "STAR_TPA", "name": "STAR HEALTH TPA", "discount_percent": 10.0},
+    ).json()
+    tft = next(p for p in panels if p["code"] == "TFT")
+    cs_urine = next(p for p in panels if p["code"] == "CS_URINE")
+    hp_biopsy = next(p for p in panels if p["code"] == "HP_BIOPSY")
+
+    client.put(f"/api/companies/{comp['id']}/prices", headers=hdr, json={"panel_prices": {str(tft["id"]): 350.0}})
+
+    # 3. Create Staff Operator & record report under Staff user
+    staff = client.post(
+        "/api/users/staff",
+        headers=hdr,
+        json={"username": "op_priya", "full_name": "Priya Operator", "password": "op123", "role": "STAFF"},
+    )
+    assert staff.status_code == 200
+    tok_staff = client.post("/api/auth/login", json={"username": "op_priya", "password": "op123"}).json()["token"]
+    hdr_staff = _auth_headers(tok_staff)
+
+    rep_mix = client.post(
+        "/api/reports",
+        headers=hdr_staff,
+        json={
+            "patient_name": "CULTURE HP PATIENT",
+            "age_value": 40,
+            "sex": "F",
+            "company_id": comp["id"],
+            "panel_ids": [tft["id"], cs_urine["id"], hp_biopsy["id"]],
+            "paid_amount": 500,
+            "payment_mode": "CASH",
+        },
+    ).json()
+    # Custom price for TFT (350) + 10% disc on CS_URINE (495) + 10% disc on HP_BIOPSY (720) = 1565
+    assert rep_mix["gross_amount"] == 1565.0
+    assert rep_mix["due_amount"] == 1065.0
+    assert rep_mix["created_by_username"] == "op_priya"
+
+    # Update Culture & Histopathology structured JSON + generate PDF
+    updated_panels = []
+    for rp in rep_mix["panels"]:
+        if rp["panel_type"] == "CULTURE":
+            rp["culture_data"] = {
+                "specimen": "Mid-Stream Urine",
+                "gram_stain": "Many pus cells seen",
+                "colony_count": "> 1,00,000 CFU/ml",
+                "organism": "Escherichia coli",
+                "antibiotics": [{"name": "Amikacin (AK)", "sensitivity": "S", "mic": "2"}],
+            }
+        elif rp["panel_type"] == "HISTOPATHOLOGY":
+            rp["narrative_data"] = {
+                "specimen": "Endometrial Curettage",
+                "clinical_history": "AUB",
+                "gross": "Multiple grey-brown tissue bits",
+                "microscopic": "Proliferative phase endometrium",
+                "impression": "Proliferative Endometrium. Negative for malignancy.",
+                "notes": "Clinical correlation advised",
+            }
+        updated_panels.append(rp)
+
+    upd_mix = client.put(
+        f"/api/reports/{rep_mix['id']}",
+        headers=hdr,
+        json={"panels": updated_panels, "status": "VERIFIED"},
+    ).json()
+    pdf = client.get(f"/api/reports/{upd_mix['id']}/pdf?token={tok}")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-")
+
+    # 4. MIS Reports endpoints
+    mis_user = client.get("/api/mis/user_collection", headers=hdr).json()
+    assert any(u["username"] == "op_priya" and u["paid_amount"] == 500.0 for u in mis_user["grouped_rows"])
+    mis_test = client.get("/api/mis/test_collection", headers=hdr).json()
+    assert len(mis_test["grouped_rows"]) >= 3
+    mis_due = client.get("/api/mis/due_receive", headers=hdr).json()
+    assert mis_due["summary"]["total_due"] == 1065.0
+    mis_culture = client.get("/api/mis/culture_reports", headers=hdr).json()
+    assert len(mis_culture["rows"]) == 1
+    assert "Escherichia coli" in mis_culture["rows"][0]["culture_organisms"]
+
+    # 5. Batch Test Order Arrange + Year End + Delete by Date
+    batch_res = client.put(
+        "/api/panels/batch-order",
+        headers=hdr,
+        json={"items": [{"id": tft["id"], "sort_order": 5, "short_name": "TFT-FAST", "price": 480}]},
+    )
+    assert batch_res.status_code == 200 and batch_res.json()["updated"] == 1
+
+    ye = client.post(
+        "/api/utilities/year-end",
+        headers=hdr,
+        json={"financial_year": "2027-28", "lab_no_prefix": "27-", "reset_lab_no": True},
+    ).json()
+    assert ye["financial_year"] == "2027-28"
+    assert ye["lab_no_prefix"] == "27-"
+    assert ye["next_lab_no"] == 1
+
+    iso_today = upd_mix["report_date_iso"]
+    del_res = client.post(
+        "/api/utilities/delete-by-date",
+        headers=hdr,
+        json={"from_date": iso_today, "to_date": iso_today},
+    ).json()
+    assert del_res["deleted_count"] == 1
+

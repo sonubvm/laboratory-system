@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS users (
     lab_name TEXT NOT NULL DEFAULT 'CITY DIAGNOSTIC LABORATORY',
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'LAB_OWNER',
+    owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -147,12 +148,20 @@ CREATE TABLE IF NOT EXISTS lab_settings (
     pathologist_name TEXT NOT NULL DEFAULT 'Dr. Pathologist',
     pathologist_qual TEXT NOT NULL DEFAULT 'M.D. (Pathology)',
     technician_name TEXT NOT NULL DEFAULT 'Lab Technician',
+    second_doctor_name TEXT NOT NULL DEFAULT '',
+    second_doctor_qual TEXT NOT NULL DEFAULT '',
     use_letterhead_gap INTEGER NOT NULL DEFAULT 1,
     letterhead_top_mm REAL NOT NULL DEFAULT 30.0,
     show_lab_header INTEGER NOT NULL DEFAULT 0,
     show_barcode INTEGER NOT NULL DEFAULT 1,
     show_signatures INTEGER NOT NULL DEFAULT 0,
+    print_font_size INTEGER NOT NULL DEFAULT 12,
+    auto_print_receipt INTEGER NOT NULL DEFAULT 0,
     next_lab_no INTEGER NOT NULL DEFAULT 1,
+    lab_no_prefix TEXT NOT NULL DEFAULT '',
+    financial_year TEXT NOT NULL DEFAULT '2026-27',
+    enable_sms_whatsapp INTEGER NOT NULL DEFAULT 1,
+    sms_template TEXT NOT NULL DEFAULT 'Dear {patient_name}, your lab report (Lab No: {lab_no}) at {lab_name} is ready. Bill: Rs.{net_amount}, Due: Rs.{due_amount}.',
     receipt_footer TEXT NOT NULL DEFAULT 'Thank you! Reports can also be collected online.'
 );
 
@@ -184,14 +193,17 @@ CREATE TABLE IF NOT EXISTS test_panels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     code TEXT NOT NULL,
+    short_name TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'General',
+    panel_type TEXT NOT NULL DEFAULT 'STANDARD',
     price REAL NOT NULL DEFAULT 0.0,
     has_specimen_line INTEGER NOT NULL DEFAULT 0,
     default_specimen TEXT NOT NULL DEFAULT '',
     default_method TEXT NOT NULL DEFAULT '',
     has_interpretation INTEGER NOT NULL DEFAULT 0,
     interpretation_template TEXT NOT NULL DEFAULT '',
+    narrative_template_json TEXT NOT NULL DEFAULT '{}',
     comments_text TEXT NOT NULL DEFAULT '',
     end_of_report_text TEXT NOT NULL DEFAULT '',
     show_unit_column INTEGER NOT NULL DEFAULT 1,
@@ -199,6 +211,37 @@ CREATE TABLE IF NOT EXISTS test_panels (
     sort_order INTEGER NOT NULL DEFAULT 100,
     is_active INTEGER NOT NULL DEFAULT 1,
     UNIQUE(user_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS company_rate_cards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL,
+    discount_percent REAL NOT NULL DEFAULT 0.0,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(user_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS company_panel_prices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    company_id INTEGER NOT NULL REFERENCES company_rate_cards(id) ON DELETE CASCADE,
+    panel_id INTEGER NOT NULL REFERENCES test_panels(id) ON DELETE CASCADE,
+    custom_price REAL NOT NULL DEFAULT 0.0,
+    UNIQUE(company_id, panel_id)
+);
+
+CREATE TABLE IF NOT EXISTS microbiology_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    code TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(user_id, item_type, name)
 );
 
 CREATE TABLE IF NOT EXISTS test_parameters (
@@ -258,6 +301,10 @@ CREATE TABLE IF NOT EXISTS patients_reports (
     commission_percent REAL NOT NULL DEFAULT 0.0,
     commission_amount REAL NOT NULL DEFAULT 0.0,
     notes TEXT NOT NULL DEFAULT '',
+    company_id INTEGER,
+    company_name TEXT NOT NULL DEFAULT 'GENERAL',
+    created_by_user_id INTEGER,
+    created_by_username TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(user_id, lab_no)
@@ -268,11 +315,14 @@ CREATE TABLE IF NOT EXISTS report_panels (
     report_id INTEGER NOT NULL REFERENCES patients_reports(id) ON DELETE CASCADE,
     panel_id INTEGER NOT NULL REFERENCES test_panels(id) ON DELETE CASCADE,
     panel_name_snapshot TEXT NOT NULL,
+    panel_type_snapshot TEXT NOT NULL DEFAULT 'STANDARD',
     price_snapshot REAL NOT NULL DEFAULT 0.0,
     specimen TEXT NOT NULL DEFAULT '',
     method TEXT NOT NULL DEFAULT '',
     interpretation TEXT NOT NULL DEFAULT '',
     comments TEXT NOT NULL DEFAULT '',
+    culture_data_json TEXT NOT NULL DEFAULT '{}',
+    narrative_data_json TEXT NOT NULL DEFAULT '{}',
     reported_at TEXT NOT NULL DEFAULT '',
     page_group INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 100
@@ -535,6 +585,49 @@ def _sqlite_repair_old_fk_refs(conn: DBWrapper) -> None:
         conn._conn.execute("PRAGMA foreign_keys = ON;")
 
 
+_ADDITIVE_MIGRATIONS = [
+    ("users", "owner_user_id", "INTEGER"),
+    ("lab_settings", "second_doctor_name", "TEXT NOT NULL DEFAULT ''"),
+    ("lab_settings", "second_doctor_qual", "TEXT NOT NULL DEFAULT ''"),
+    ("lab_settings", "print_font_size", "INTEGER NOT NULL DEFAULT 12"),
+    ("lab_settings", "auto_print_receipt", "INTEGER NOT NULL DEFAULT 0"),
+    ("lab_settings", "lab_no_prefix", "TEXT NOT NULL DEFAULT ''"),
+    ("lab_settings", "financial_year", "TEXT NOT NULL DEFAULT '2026-27'"),
+    ("lab_settings", "enable_sms_whatsapp", "INTEGER NOT NULL DEFAULT 1"),
+    (
+        "lab_settings",
+        "sms_template",
+        "TEXT NOT NULL DEFAULT 'Dear {patient_name}, your lab report (Lab No: {lab_no}) at {lab_name} is ready. Bill: Rs.{net_amount}, Due: Rs.{due_amount}.'",
+    ),
+    ("test_panels", "short_name", "TEXT NOT NULL DEFAULT ''"),
+    ("test_panels", "panel_type", "TEXT NOT NULL DEFAULT 'STANDARD'"),
+    ("test_panels", "narrative_template_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("patients_reports", "company_id", "INTEGER"),
+    ("patients_reports", "company_name", "TEXT NOT NULL DEFAULT 'GENERAL'"),
+    ("patients_reports", "created_by_user_id", "INTEGER"),
+    ("patients_reports", "created_by_username", "TEXT NOT NULL DEFAULT ''"),
+    ("report_panels", "panel_type_snapshot", "TEXT NOT NULL DEFAULT 'STANDARD'"),
+    ("report_panels", "culture_data_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("report_panels", "narrative_data_json", "TEXT NOT NULL DEFAULT '{}'"),
+]
+
+
+def _ensure_additive_columns(conn: DBWrapper) -> None:
+    """Safely add new columns to existing SQLite or PostgreSQL databases without touching user data."""
+    if IS_POSTGRES:
+        for tbl, col, ddl in _ADDITIVE_MIGRATIONS:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {ddl}")
+        return
+
+    cache: Dict[str, set[str]] = {}
+    for tbl, col, ddl in _ADDITIVE_MIGRATIONS:
+        if tbl not in cache:
+            cache[tbl] = {r["name"] for r in conn.fetchall(f"PRAGMA table_info({tbl})")}
+        if col not in cache[tbl]:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
+            cache[tbl].add(col)
+
+
 def init_db() -> None:
     with db_session() as conn:
         if not IS_POSTGRES:
@@ -543,3 +636,4 @@ def init_db() -> None:
             conn.executescript(SCHEMA_SQL_SQLITE)
         else:
             conn.executescript(_postgres_schema())
+        _ensure_additive_columns(conn)

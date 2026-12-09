@@ -96,11 +96,48 @@ export const api = {
   deletePanel: (id) => request(`/panels/${id}`, { method: 'DELETE' }),
   upsertParameter: (panelId, data) => request(`/panels/${panelId}/parameters`, { method: 'POST', body: JSON.stringify(data) }),
   deleteParameter: (paramId) => request(`/parameters/${paramId}`, { method: 'DELETE' }),
+  batchUpdatePanelOrder: (items) => request('/panels/batch-order', { method: 'PUT', body: JSON.stringify({ items }) }),
+  syncStandardCatalog: () => request('/panels/sync-catalog', { method: 'POST' }),
 
-  listReports: (search = '', status = '') => {
+  listCompanies: () => request('/companies'),
+  createCompany: (data) => request('/companies', { method: 'POST', body: JSON.stringify(data) }),
+  updateCompany: (id, data) => request(`/companies/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  setCompanyPrices: (id, panelPrices) =>
+    request(`/companies/${id}/prices`, { method: 'PUT', body: JSON.stringify({ panel_prices: panelPrices }) }),
+  deleteCompany: (id) => request(`/companies/${id}`, { method: 'DELETE' }),
+
+  listMicrobiology: (itemType = '') =>
+    request(`/microbiology${itemType ? `?item_type=${encodeURIComponent(itemType)}` : ''}`),
+  upsertMicrobiology: (data) => request('/microbiology', { method: 'POST', body: JSON.stringify(data) }),
+  deleteMicrobiology: (id) => request(`/microbiology/${id}`, { method: 'DELETE' }),
+
+  getMisReport: (reportType, paramsObj = {}) => {
+    const p = new URLSearchParams();
+    Object.entries(paramsObj).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        p.set(k, String(v));
+      }
+    });
+    return request(`/mis/${reportType}?${p.toString()}`);
+  },
+
+  listStaffUsers: () => request('/users/staff'),
+  createStaffUser: (data) => request('/users/staff', { method: 'POST', body: JSON.stringify(data) }),
+  deleteStaffUser: (id) => request(`/users/staff/${id}`, { method: 'DELETE' }),
+
+  deleteReportsByDate: (fromDate, toDate) =>
+    request('/utilities/delete-by-date', {
+      method: 'POST',
+      body: JSON.stringify({ from_date: fromDate, to_date: toDate }),
+    }),
+  yearEndRollover: (data) =>
+    request('/utilities/year-end', { method: 'POST', body: JSON.stringify(data) }),
+
+  listReports: (search = '', status = '', panelType = '') => {
     const params = new URLSearchParams();
     if (search) params.set('search', search);
     if (status) params.set('status', status);
+    if (panelType) params.set('panel_type', panelType);
     return request(`/reports?${params.toString()}`);
   },
   getReport: (id) => request(`/reports/${id}`),
